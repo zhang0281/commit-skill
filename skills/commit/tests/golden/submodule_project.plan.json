@@ -143,7 +143,7 @@
     ]
   },
   "notes": [
-    "默认固定提交边界：单项目一个根仓提交；多子模块时每个 dirty 子模块一个内部提交，父仓指针合并到一个根仓提交。",
+    "默认收敛为一个详尽的根仓原子提交；仅在跨子模块物理边界、改动明显正交互不相关或显式 split 时拆分为多提交。",
     "commit-session / apply-plan 会在执行前内部运行 coverage；独立 coverage 命令仅用于调试。",
     "Codex 与 Claude Code 均调用同一组 Python 脚本；差异只在外层 skill metadata。"
   ]

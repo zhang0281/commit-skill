@@ -20,6 +20,7 @@ class PreflightTest(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self.tempdir.name)
         subprocess.run(["git", "init", "-b", "main", str(self.repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "commit.gpgsign", "false"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "test@example.com"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Test"], check=True)
         (self.repo / "a.txt").write_text("base\n", encoding="utf-8")

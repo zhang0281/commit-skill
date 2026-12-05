@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from fnmatch import fnmatch
 import hashlib
 import os
-from fnmatch import fnmatch
 from pathlib import Path
+import re
 
 from .errors import ErrorCode, SkillError
 from .process import git, head_exists
@@ -39,6 +40,8 @@ CONFIG_LIKE_FILES = {
     "Makefile",
     ".env.example",
 }
+
+SUBMODULE_STATUS_RE = re.compile(r"^([0-9a-fA-F]+)\s+(.+?)(?:\s+\([^()\s]+\))?$")
 
 
 def classify_path(path: str) -> str:
@@ -102,12 +105,13 @@ def expand_targets(changed: list[str], patterns: list[str]) -> list[str]:
 def parse_status_lines(lines: list[str]) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
     for line in lines:
-        if not line.strip():
+        if not line.strip() or (line.startswith("=== ") and line.endswith(" ===")):
             continue
         status = line[:2]
         rest = line[3:]
         path = rest.split(" -> ", 1)[-1].strip()
-        entries.append({"status": status, "path": path, "category": classify_path(path)})
+        if path:
+            entries.append({"status": status, "path": path, "category": classify_path(path)})
     return entries
 
 
@@ -121,6 +125,29 @@ def _read_null_terminated(data: str, index: int) -> tuple[str, int]:
     return value, index
 
 
+def parse_porcelain_z_output(data: str) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    index = 0
+    length = len(data)
+    while index + 2 <= length:
+        status = data[index : index + 2]
+        index += 2
+        if index < length and data[index] == " ":
+            index += 1
+        if index >= length:
+            break
+        first_path, index = _read_null_terminated(data, index)
+        if not first_path:
+            continue
+        entry = {"status": status, "path": first_path, "category": classify_path(first_path)}
+        if status[0] in {"R", "C"}:
+            second_path, index = _read_null_terminated(data, index)
+            if second_path:
+                entry["old_path"] = second_path
+        entries.append(entry)
+    return entries
+
+
 def parse_status(repo: str) -> list[dict[str, str]]:
     result = git(repo, "status", "--porcelain", "-z", "--untracked-files=all")
     if result.returncode != 0:
@@ -129,29 +156,7 @@ def parse_status(repo: str) -> list[dict[str, str]]:
             result.stderr.strip() or "无法获取 git status",
             {"repo": repo},
         )
-
-    entries: list[dict[str, str]] = []
-    data = result.stdout
-    index = 0
-    length = len(data)
-    while index + 2 <= length:
-        status = data[index : index + 2]
-        index += 2
-        while index < length and data[index] == " ":
-            index += 1
-        if index >= length:
-            break
-        first_path, index = _read_null_terminated(data, index)
-        if not first_path:
-            continue
-        path = first_path
-        entry = {"status": status, "path": path, "category": classify_path(path)}
-        if status[0] in {"R", "C"}:
-            second_path, index = _read_null_terminated(data, index)
-            if second_path:
-                entry["old_path"] = second_path
-        entries.append(entry)
-    return entries
+    return parse_porcelain_z_output(result.stdout)
 
 
 def changed_file_paths(repo: str) -> list[str]:
@@ -164,10 +169,10 @@ def parse_submodule_status_output(text: str) -> list[dict[str, object]]:
         if not line.strip():
             continue
         prefix = line[0]
-        parts = line[1:].strip().split()
-        if len(parts) < 2:
+        match = SUBMODULE_STATUS_RE.match(line[1:].strip())
+        if not match:
             continue
-        entries.append({"prefix": prefix, "sha": parts[0], "path": parts[1]})
+        entries.append({"prefix": prefix, "sha": match.group(1), "path": match.group(2)})
     return entries
 
 
@@ -241,15 +246,21 @@ def collect_changed_submodule_details(repo: str, paths: set[str]) -> dict[str, d
     details: dict[str, dict[str, object]] = {}
     for path in sorted(paths):
         sub_repo = str(Path(repo, path))
-        dirty_result = git(sub_repo, "status", "--short", "--untracked-files=all")
+        dirty_result = git(sub_repo, "status", "--porcelain", "-z", "--untracked-files=all")
         if dirty_result.returncode not in {0, 128}:
             raise SkillError(
                 ErrorCode.SUBMODULE_SCAN_FAILED,
                 dirty_result.stderr.strip() or "无法获取子模块状态",
                 {"path": path},
             )
-        dirty_status = parse_status_lines(dirty_result.stdout.splitlines()) if dirty_result.stdout else []
-        dirty_files = [entry["path"] for entry in dirty_status]
+        raw_status = dirty_result.stdout
+        if "\0" in raw_status:
+            dirty_status = parse_porcelain_z_output(raw_status)
+        elif raw_status:
+            dirty_status = parse_status_lines(raw_status.splitlines())
+        else:
+            dirty_status = []
+        dirty_files = sorted({entry["path"] for entry in dirty_status})
         ahead_result = git(sub_repo, "log", "--oneline", "@{u}..HEAD")
         ahead_commits = ahead_result.stdout.splitlines() if ahead_result.returncode == 0 else []
         details[path] = {
@@ -260,6 +271,24 @@ def collect_changed_submodule_details(repo: str, paths: set[str]) -> dict[str, d
     return details
 
 
+def _unpack_legacy_submodule_state(
+    state: dict[str, object],
+) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], set[str]]:
+    status_map = state.get("status_map", {})
+    dirty_blocks = state.get("dirty_blocks", {})
+    ahead_blocks = state.get("ahead_blocks", {})
+    all_keys = set(status_map) | set(dirty_blocks) | set(ahead_blocks)
+    details = {
+        key: {
+            "dirty_status": parse_status_lines(dirty_blocks.get(key, [])),
+            "dirty_files": [entry["path"] for entry in parse_status_lines(dirty_blocks.get(key, []))],
+            "ahead_commits": ahead_blocks.get(key, []),
+        }
+        for key in all_keys
+    }
+    return status_map, details, set(details)
+
+
 def build_submodule_record(
     repo: str,
     path: str,
@@ -268,22 +297,7 @@ def build_submodule_record(
     changed_paths: set[str] | None = None,
 ) -> dict[str, object]:
     if "status_map" in status_map and details is None:
-        state = status_map
-        status_map = state.get("status_map", {})
-        details = {
-            path_key: {
-                "dirty_status": parse_status_lines(state.get("dirty_blocks", {}).get(path_key, [])),
-                "dirty_files": [
-                    entry["path"]
-                    for entry in parse_status_lines(state.get("dirty_blocks", {}).get(path_key, []))
-                ],
-                "ahead_commits": state.get("ahead_blocks", {}).get(path_key, []),
-            }
-            for path_key in set(state.get("status_map", {}))
-            | set(state.get("dirty_blocks", {}))
-            | set(state.get("ahead_blocks", {}))
-        }
-        changed_paths = set(details)
+        status_map, details, changed_paths = _unpack_legacy_submodule_state(status_map)
     details = details or {}
     changed_paths = changed_paths or set()
     status_entry = status_map.get(path)
@@ -345,10 +359,15 @@ def fingerprint_paths(repo: str, paths: list[str]) -> list[dict[str, object]]:
 
 def _submodule_pattern_matches(submodule_path: str, inner_path: str, patterns: list[str]) -> bool:
     full_path = f"{submodule_path}/{inner_path}" if inner_path else submodule_path
-    return matches_pattern(submodule_path, patterns) or matches_pattern(full_path, patterns) or bool(inner_path and matches_pattern(inner_path, patterns))
+    return matches_pattern(submodule_path, patterns) or matches_pattern(full_path, patterns)
 
 
-def _filter_submodule_dirty_files(submodule_path: str, dirty_files: list[str], includes: list[str], excludes: list[str]) -> tuple[list[str], list[str]]:
+def _filter_submodule_dirty_files(
+    submodule_path: str,
+    dirty_files: list[str],
+    includes: list[str],
+    excludes: list[str],
+) -> tuple[list[str], list[str]]:
     included = [
         path
         for path in dirty_files
@@ -359,7 +378,11 @@ def _filter_submodule_dirty_files(submodule_path: str, dirty_files: list[str], i
     return sorted(filtered), sorted(excluded)
 
 
-def filter_submodules(submodules: list[dict[str, object]], includes: list[str], excludes: list[str]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+def filter_submodules(
+    submodules: list[dict[str, object]],
+    includes: list[str],
+    excludes: list[str],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     filtered: list[dict[str, object]] = []
     excluded_records: list[dict[str, object]] = []
     for submodule in submodules:
@@ -375,15 +398,18 @@ def filter_submodules(submodules: list[dict[str, object]], includes: list[str], 
             continue
         if not kept_dirty and not keep_pointer:
             if dirty_files or has_pointer_or_ahead:
-                excluded_records.append({"path": path, "dirty_files": excluded_dirty or dirty_files, "pointer": has_pointer_or_ahead})
+                excluded_records.append(
+                    {"path": path, "dirty_files": excluded_dirty or dirty_files, "pointer": has_pointer_or_ahead}
+                )
             continue
         record = dict(submodule)
         record["dirty_files"] = kept_dirty
         record["dirty_status"] = [entry for entry in submodule.get("dirty_status", []) if entry.get("path") in kept_dirty]
         record["dirty"] = bool(kept_dirty)
         record["requires_pointer_update"] = bool(kept_dirty) or keep_pointer
-        if excluded_dirty:
-            record["excluded_dirty_files"] = excluded_dirty
+        omitted_dirty = sorted(set(dirty_files) - set(kept_dirty))
+        if omitted_dirty:
+            record["excluded_dirty_files"] = omitted_dirty
         filtered.append(record)
     return filtered, excluded_records
 

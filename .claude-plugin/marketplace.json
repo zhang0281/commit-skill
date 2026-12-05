@@ -6,12 +6,12 @@
   },
   "metadata": {
     "description": "Custom skills published by zhang0281",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "plugins": [
     {
       "name": "commit-skill",
-      "description": "规范 Git 提交技能，支持分组分析、coverage audit 与多行 commit message 生成。",
+      "description": "规范 Git 提交技能：默认收敛为详尽的原子单提交，支持正交/子模块/显式拆分、独立临时索引隔离与快照覆盖校验。",
       "source": "./",
       "strict": false,
       "skills": [

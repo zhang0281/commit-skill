@@ -40,8 +40,9 @@ class SubmodulePlanTest(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_plan_detects_submodule_internal_and_pointer(self) -> None:
+        out_file = Path(self.tempdir.name) / "sub1.plan.json"
         result = subprocess.run(
-            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.parent), "--json"],
+            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.parent), "--out", str(out_file), "--json"],
             check=True,
             capture_output=True,
             text=True,
@@ -55,8 +56,9 @@ class SubmodulePlanTest(unittest.TestCase):
         self.assertEqual(payload["commits"][1]["id"], "repo:submodule-pointers")
 
     def test_exclude_submodule_path(self) -> None:
+        out_file = Path(self.tempdir.name) / "sub2.plan.json"
         result = subprocess.run(
-            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.parent), "--exclude", "vendor/child", "--json"],
+            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.parent), "--out", str(out_file), "--exclude", "vendor/child", "--json"],
             check=True,
             capture_output=True,
             text=True,

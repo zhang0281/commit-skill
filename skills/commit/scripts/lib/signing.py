@@ -9,6 +9,10 @@ from .process import gpg, gpgconf, git_get
 GPG_ERROR_PATTERNS = (
     "failed to sign the data",
     "signing failed",
+    "cannot run gpg",
+    "gpg failed",
+    "no secret key",
+    "secret key not available",
     "no agent running",
     "can't connect to the gpg-agent",
     "failed to start gpg-agent",
@@ -98,6 +102,13 @@ def peek_signing(repo: str, requested_sign_mode: str | None = None) -> dict[str,
     }
 
 
+def _non_default_signer_configured(repo: str) -> bool:
+    gpg_format = (git_get(repo, "gpg.format") or git_get(repo, "gpg.format", global_scope=True)).lower()
+    if gpg_format and gpg_format != "openpgp":
+        return True
+    return bool(git_get(repo, "gpg.program") or git_get(repo, "gpg.program", global_scope=True))
+
+
 def detect_signing(repo: str, requested_sign_mode: str | None = None) -> dict[str, object]:
     env = current_env()
     launch = gpgconf("--launch", "gpg-agent", env=env)
@@ -111,7 +122,10 @@ def detect_signing(repo: str, requested_sign_mode: str | None = None) -> dict[st
             key_ids.append(match.group(1))
 
     base = peek_signing(repo, requested_sign_mode=requested_sign_mode)
-    signing_available = bool(key_ids) or bool(base["signing_available"])
+    if secret_keys.returncode == 127 and not _non_default_signer_configured(repo):
+        signing_available = False
+    else:
+        signing_available = bool(key_ids) or bool(base["signing_available"])
     return {
         **base,
         "probe_mode": "full",

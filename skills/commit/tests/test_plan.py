@@ -26,8 +26,10 @@ class PlanCommandTest(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_plan_builds_candidate_commits(self) -> None:
+        out_file = self.repo.parent / f"{self.repo.name}-plan1.json"
+        self.addCleanup(out_file.unlink, missing_ok=True)
         result = subprocess.run(
-            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--json"],
+            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--out", str(out_file), "--json"],
             check=True,
             capture_output=True,
             text=True,
@@ -46,8 +48,10 @@ class PlanCommandTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
         subprocess.run(["git", "-C", str(self.repo), "mv", "src/app.py", "src/main.py"], check=True)
+        out_file = self.repo.parent / f"{self.repo.name}-plan2.json"
+        self.addCleanup(out_file.unlink, missing_ok=True)
         result = subprocess.run(
-            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--json", "--sign-mode", "unsigned"],
+            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--out", str(out_file), "--json", "--sign-mode", "unsigned"],
             check=True,
             capture_output=True,
             text=True,
@@ -58,8 +62,10 @@ class PlanCommandTest(unittest.TestCase):
         self.assertNotIn("src/app.py", paths)
 
     def test_plan_preserves_auto_sign_mode_with_hint(self) -> None:
+        out_file = self.repo.parent / f"{self.repo.name}-plan3.json"
+        self.addCleanup(out_file.unlink, missing_ok=True)
         result = subprocess.run(
-            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--json", "--sign-mode", "auto"],
+            ["python3", "-B", str(SCRIPT), "plan", "--repo", str(self.repo), "--out", str(out_file), "--json", "--sign-mode", "auto"],
             check=True,
             capture_output=True,
             text=True,

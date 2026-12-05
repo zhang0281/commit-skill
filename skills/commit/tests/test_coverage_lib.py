@@ -179,3 +179,16 @@ class CoverageLibTest(unittest.TestCase):
         with self.assertRaises(SkillError):
             cov.validate_plan_file(wrong_order, require_messages=False)
 
+        wrong_order_repo_kind = {
+            "repo": "/repo",
+            "commits": [
+                {"id": "repo:submodule-pointers", "repo_path": "/repo", "paths": ["vendor/x"], "kind": "repo"},
+                {"id": "submodule-internal:vendor/x", "repo_path": "/repo/vendor/x", "paths": ["m.py"], "kind": "submodule_internal"},
+            ],
+            "exclude": [],
+            "coverage_baseline": wrong_order["coverage_baseline"],
+        }
+        with self.assertRaises(SkillError) as repo_order_ctx:
+            cov.validate_plan_file(wrong_order_repo_kind, require_messages=False)
+        self.assertEqual(repo_order_ctx.exception.code, ErrorCode.PLAN_FILE_INVALID)
+

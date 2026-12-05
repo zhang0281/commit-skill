@@ -4,13 +4,14 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
+import signal
 import subprocess
 import tempfile
 
 from .coverage import resolve_commit_paths
 from .errors import ErrorCode, SkillError
-from .executor import stage_paths
+from .executor import clean_git_env, isolated_index_env, stage_paths
+from .process import git, head_exists
 
 
 CONFIG_NAME = ".commit-skill.json"
@@ -98,38 +99,33 @@ def _candidate_paths(plan: dict[str, object]) -> dict[str, list[str]]:
 def _diff_check(repo: str, paths: list[str]) -> dict[str, object]:
     if not paths:
         return {"repo_path": repo, "paths": [], "passed": True, "output": ""}
-    git_dir = subprocess.run(
-        ["git", "-C", repo, "rev-parse", "--git-dir"],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if git_dir.returncode != 0:
-        raise SkillError(ErrorCode.PREFLIGHT_FAILED, git_dir.stderr.strip() or "无法定位 Git index")
-    index_path = Path(git_dir.stdout.strip())
-    if not index_path.is_absolute():
-        index_path = Path(repo, index_path)
-    source_index = index_path / "index" if index_path.is_dir() else index_path
-    fd, temp_index = tempfile.mkstemp(prefix="commit-index-", dir=tempfile.gettempdir())
-    os.close(fd)
-    try:
-        if source_index.exists():
-            shutil.copyfile(source_index, temp_index)
-        else:
-            Path(temp_index).unlink(missing_ok=True)
-        env = os.environ.copy()
-        env["GIT_INDEX_FILE"] = temp_index
-        stage_paths(repo, paths, env, ErrorCode.PREFLIGHT_FAILED)
-        head = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"], capture_output=True, check=False)
-        args = ["git", "-C", repo, "diff", "--cached", "--check"]
-        if head.returncode == 0:
+    with isolated_index_env(repo, os.environ.copy(), ErrorCode.PREFLIGHT_FAILED) as isolated_env:
+        stage_paths(repo, paths, isolated_env, ErrorCode.PREFLIGHT_FAILED)
+        args = ["diff", "--cached", "--check"]
+        if head_exists(repo):
             args.append("HEAD")
         args.extend(["--", *paths])
-        result = subprocess.run(args, env=env, text=True, capture_output=True, check=False)
+        result = git(repo, *args, env=clean_git_env(isolated_env))
         output = (result.stdout + result.stderr).strip()
-        return {"repo_path": repo, "paths": paths, "passed": result.returncode == 0, "output": output[:OUTPUT_LIMIT]}
-    finally:
-        Path(temp_index).unlink(missing_ok=True)
+        return {
+            "repo_path": repo,
+            "paths": paths,
+            "passed": result.returncode == 0,
+            "output": output[:OUTPUT_LIMIT],
+        }
+
+
+def _kill_process_tree(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+    else:
+        process.kill()
+    process.wait()
 
 
 def start_preflight(plan: dict[str, object]) -> PreflightRun:
@@ -140,17 +136,20 @@ def start_preflight(plan: dict[str, object]) -> PreflightRun:
         raise SkillError(ErrorCode.PREFLIGHT_FAILED, "git diff --check 未通过", {"diff_check": failed})
 
     running: list[RunningCheck] = []
-    for repo in grouped:
-        for command in _read_commands(repo):
-            stdout_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-            stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    root_repo = str(plan.get("repo", ""))
+    if grouped and root_repo:
+        for command in _read_commands(root_repo):
+            stdout_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+            stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
             try:
                 process = subprocess.Popen(
                     command["argv"],
-                    cwd=repo,
+                    cwd=root_repo,
                     stdout=stdout_file,
                     stderr=stderr_file,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=True,
                 )
             except OSError as exc:
                 stdout_file.close()
@@ -159,13 +158,13 @@ def start_preflight(plan: dict[str, object]) -> PreflightRun:
                 raise SkillError(
                     ErrorCode.PREFLIGHT_FAILED,
                     f"无法启动 preflight command: {exc}",
-                    {"name": command["name"], "argv": command["argv"], "repo": repo},
+                    {"name": command["name"], "argv": command["argv"], "repo": root_repo},
                 ) from exc
             running.append(
                 RunningCheck(
                     name=str(command["name"]),
                     argv=list(command["argv"]),
-                    cwd=repo,
+                    cwd=root_repo,
                     process=process,
                     stdout_file=stdout_file,
                     stderr_file=stderr_file,
@@ -177,9 +176,7 @@ def start_preflight(plan: dict[str, object]) -> PreflightRun:
 
 def cancel_preflight(run: PreflightRun) -> None:
     for item in run.tests:
-        if item.process.poll() is None:
-            item.process.kill()
-            item.process.wait()
+        _kill_process_tree(item.process)
         item.stdout_file.close()
         item.stderr_file.close()
 
@@ -192,8 +189,8 @@ def finish_preflight(run: PreflightRun) -> dict[str, object]:
             returncode = item.process.wait(timeout=item.timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
-            item.process.kill()
-            returncode = item.process.wait()
+            _kill_process_tree(item.process)
+            returncode = item.process.returncode if item.process.returncode is not None else -9
         item.stdout_file.seek(0)
         item.stderr_file.seek(0)
         stdout = item.stdout_file.read()[-OUTPUT_LIMIT:]

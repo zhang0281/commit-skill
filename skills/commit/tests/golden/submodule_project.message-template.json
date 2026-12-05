@@ -5,13 +5,14 @@
   "schema_version": 1,
   "tool": "commit-skill",
   "mode": "message-only",
+  "split_policy": "single",
   "repo": "<REPO>",
   "branch": "main",
   "rules": [
     "只填写 commits[].id/type/title/bullets。",
-    "不得新增、删除、合并、拆分或重排 commit。",
+    "不得新增、删除、合并、拆分或重排 commit；单提交涉及多模块时请通过 3~7 条具体语义 bullets 完整展开各部分变更。",
     "title 只写 Conventional Commit 冒号后的中文标题正文，需要准确概括本次变更的核心意图。",
-    "bullets 为字符串数组；基于 diff_summary 提炼变更的语义描述，说明做了什么、为什么做，而非罗列路径或计数。",
+    "bullets 为字符串数组；基于 diff_summary.outline 与 semantic_diff 提炼详尽语义（做了什么、为什么做、影响面），而非罗列路径或计数。",
     "禁止直接使用 '涉及 X'、'处理 N 个文件改动'、'包含 X 改动' 这类结构性描述作为 bullets。",
     "type 应根据变更实质选择：新功能用 feat，修复用 fix，文档用 docs，重构用 refactor，测试用 test，杂项用 chore。"
   ],
@@ -32,6 +33,10 @@
           "修改 module.txt"
         ],
         "summary": "修改 module.txt",
+        "outline": [
+          "module.txt"
+        ],
+        "detail_guidance": "精炼描述核心意图与关键行为变化（建议 1~3 条语义 bullets）。",
         "semantic_diff": {
           "text": "diff --git a/module.txt b/module.txt\nindex ce01362..3b18e51 100644\n--- a/module.txt\n+++ b/module.txt\n@@ -1 +1 @@\n-hello\n+hello world\n",
           "truncated": false,
@@ -63,6 +68,10 @@
           "修改 vendor/child"
         ],
         "summary": "修改 vendor/child",
+        "outline": [
+          "vendor/child"
+        ],
+        "detail_guidance": "精炼描述核心意图与关键行为变化（建议 1~3 条语义 bullets）。",
         "semantic_diff": {
           "text": "diff --git a/vendor/child b/vendor/child\n--- a/vendor/child\n+++ b/vendor/child\n@@ -1 +1 @@\n-Subproject commit <SUBMODULE_SHA>\n+Subproject commit <SUBMODULE_SHA>-dirty\n",
           "truncated": false,

@@ -88,7 +88,11 @@ def validate_repo_paths(plan: dict[str, object]) -> None:
     allowed = allowed_repo_paths(plan)
     invalid = [str(commit["repo_path"]) for commit in plan.get("commits", []) if str(commit["repo_path"]) not in allowed]
     if invalid:
-        raise SkillError(ErrorCode.PLAN_FILE_INVALID, "commit repo_path 不属于本次快照允许仓库", {"invalid_repo_paths": sorted(set(invalid)), "allowed_repo_paths": sorted(allowed)})
+        raise SkillError(
+            ErrorCode.PLAN_FILE_INVALID,
+            "commit repo_path 不属于本次快照允许仓库",
+            {"invalid_repo_paths": sorted(set(invalid)), "allowed_repo_paths": sorted(allowed)},
+        )
 
 
 def validate_commit_path_uniqueness_and_order(plan: dict[str, object]) -> None:
@@ -96,7 +100,11 @@ def validate_commit_path_uniqueness_and_order(plan: dict[str, object]) -> None:
     duplicates: list[dict[str, str]] = []
     internal_seen: set[str] = set()
     pointer_before_internal: list[str] = []
-    dirty_submodules = {str(entry.get("submodule_path", "")) for entry in plan.get("coverage_baseline", {}).get("submodule_changes", [])}
+    root_repo = str(plan["repo"])
+    dirty_submodules = {
+        str(entry.get("submodule_path", ""))
+        for entry in plan.get("coverage_baseline", {}).get("submodule_changes", [])
+    }
     for commit in plan.get("commits", []):
         repo_path = str(commit["repo_path"])
         for path in commit["paths"]:
@@ -108,7 +116,7 @@ def validate_commit_path_uniqueness_and_order(plan: dict[str, object]) -> None:
         if kind == "submodule_internal":
             submodule_path = str(commit.get("submodule_path") or str(commit.get("id", "")).removeprefix("submodule-internal:"))
             internal_seen.add(submodule_path)
-        if kind == "submodule_pointer":
+        if kind == "submodule_pointer" or repo_path == root_repo:
             for path in commit["paths"]:
                 path_str = str(path)
                 if path_str in dirty_submodules and path_str not in internal_seen:
@@ -116,7 +124,11 @@ def validate_commit_path_uniqueness_and_order(plan: dict[str, object]) -> None:
     if duplicates:
         raise SkillError(ErrorCode.PLAN_FILE_INVALID, "同一路径不可出现在多个 commit 中", {"duplicates": duplicates})
     if pointer_before_internal:
-        raise SkillError(ErrorCode.PLAN_FILE_INVALID, "submodule pointer commit 必须晚于 internal commit", {"submodules": sorted(set(pointer_before_internal))})
+        raise SkillError(
+            ErrorCode.PLAN_FILE_INVALID,
+            "submodule pointer commit 必须晚于 internal commit",
+            {"submodules": sorted(set(pointer_before_internal))},
+        )
 
 
 def current_fingerprint_map(repo_path: str, paths: list[str]) -> dict[str, dict[str, object]]:
@@ -135,7 +147,11 @@ def fingerprint_drift(expected: list[dict[str, object]], current: dict[str, dict
 
 def collect_snapshot_drift(plan: dict[str, object]) -> dict[str, object]:
     baseline = plan.get("coverage_baseline", {})
-    root_expected = [item for item in baseline.get("root_fingerprints", []) if str(item.get("path", "")) in set(baseline.get("root_changed_files", []))]
+    root_expected = [
+        item
+        for item in baseline.get("root_fingerprints", [])
+        if str(item.get("path", "")) in set(baseline.get("root_changed_files", []))
+    ]
     root_current = current_fingerprint_map(str(plan["repo"]), [str(item.get("path", "")) for item in root_expected])
     root_drift = fingerprint_drift(root_expected, root_current)
     submodule_drift: list[dict[str, object]] = []
@@ -144,7 +160,13 @@ def collect_snapshot_drift(plan: dict[str, object]) -> dict[str, object]:
         current = current_fingerprint_map(str(entry["repo_path"]), [str(item.get("path", "")) for item in expected])
         drift = fingerprint_drift(expected, current)
         if drift:
-            submodule_drift.append({"repo_path": entry["repo_path"], "submodule_path": entry.get("submodule_path", ""), "drift": drift})
+            submodule_drift.append(
+                {
+                    "repo_path": entry["repo_path"],
+                    "submodule_path": entry.get("submodule_path", ""),
+                    "drift": drift,
+                }
+            )
     return {"root_drift": root_drift, "submodule_drift": submodule_drift}
 
 
@@ -238,21 +260,24 @@ def run_coverage_from_plan(plan: dict[str, object]) -> dict[str, object]:
         planned_files, invalid_paths = collect_resolved_plan_paths(plan, repo_path)
         uncovered = [path for path in changed_files if path not in planned_files]
         if uncovered:
-            submodule_uncovered.append({
-                "repo_path": repo_path,
-                "submodule_path": entry.get("submodule_path", ""),
-                "uncovered_files": uncovered,
-            })
+            submodule_uncovered.append(
+                {
+                    "repo_path": repo_path,
+                    "submodule_path": entry.get("submodule_path", ""),
+                    "uncovered_files": uncovered,
+                }
+            )
         if invalid_paths:
-            out_of_snapshot_submodule_paths.append({
-                "repo_path": repo_path,
-                "submodule_path": entry.get("submodule_path", ""),
-                "paths": invalid_paths,
-            })
+            out_of_snapshot_submodule_paths.append(
+                {
+                    "repo_path": repo_path,
+                    "submodule_path": entry.get("submodule_path", ""),
+                    "paths": invalid_paths,
+                }
+            )
 
     required_pointer_updates = [item["submodule_path"] for item in baseline.get("required_pointer_updates", [])]
-    pointer_planned = root_planned
-    missing_pointer_updates = [path for path in required_pointer_updates if path not in pointer_planned]
+    missing_pointer_updates = [path for path in required_pointer_updates if path not in root_planned]
 
     drift = collect_snapshot_drift(plan)
     passed = (

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .inventory import build_inventory, fingerprint_paths
 from .signing import resolve_sign_mode
+from .units import build_coupled_units, should_expose_units
 
 SCHEMA_VERSION = 1
 
@@ -18,6 +19,7 @@ def repo_commit_template(
     title_hint: str | None = None,
     bullet_hints: list[str] | None = None,
     reason: str | None = None,
+    unit_ids: list[str] | None = None,
 ) -> dict[str, object]:
     type_hint_map = {
         "docs": "docs",
@@ -35,7 +37,7 @@ def repo_commit_template(
         "mixed": "整理相关改动",
         "submodule_pointer": "同步子模块引用",
     }
-    return {
+    payload: dict[str, object] = {
         "id": commit_id,
         "kind": "repo",
         "repo_path": repo,
@@ -51,6 +53,9 @@ def repo_commit_template(
         "sign_mode": sign_mode,
         "effective_sign_mode_hint": effective_sign_mode_hint or sign_mode,
     }
+    if unit_ids is not None:
+        payload["unit_ids"] = unit_ids
+    return payload
 
 
 def submodule_internal_template(
@@ -115,7 +120,7 @@ def root_single_commit_template(
                 f"处理 {len(root_changed_files)} 个根仓文件改动",
                 f"同步 {len(pointer_paths)} 个子模块 gitlink 指针",
             ],
-            reason="单项目根仓固定为一个提交；若伴随子模块 pointer 变更，则一并收进根仓提交。",
+            reason="默认收敛为一个详尽的根仓原子提交；伴随子模块 pointer 变更时一并收进根仓提交。",
         )
     return repo_commit_template(
         "repo:single",
@@ -127,8 +132,37 @@ def root_single_commit_template(
         type_hint="chore",
         title_hint="整理本次改动",
         bullet_hints=[f"处理 {len(root_changed_files)} 个根仓文件改动"],
-        reason="单项目默认固定为一个根仓提交；AI 仅填写 message。",
+        reason="默认收敛为一个详尽的根仓原子提交；AI 基于完整语义摘要生成详细 message。",
     )
+
+
+def root_split_commit_templates(
+    repo: str,
+    units: list[dict[str, object]],
+    sign_mode: str,
+    effective_sign_mode_hint: str | None = None,
+) -> list[dict[str, object]]:
+    commits: list[dict[str, object]] = []
+    for unit in units:
+        uid = str(unit["unit_id"])
+        paths = [str(item) for item in unit["paths"]]
+        category = str(unit["category"])
+        scope = str(unit["scope"])
+        commits.append(
+            repo_commit_template(
+                f"repo:{uid}",
+                repo,
+                paths,
+                category,
+                sign_mode,
+                effective_sign_mode_hint,
+                title_hint=f"更新 {scope} 相关改动" if category != "submodule_pointer" else "同步子模块引用",
+                bullet_hints=[f"处理 {scope} 下 {len(paths)} 个文件改动"],
+                reason="显式要求拆分提交：按同源耦合单元生成候选，AI 可直接填写或用 unit_ids 归并。",
+                unit_ids=[uid],
+            )
+        )
+    return commits
 
 
 def build_submodule_templates(
@@ -182,17 +216,19 @@ def build_plan(
         sign_mode,
         resolved_sign_mode,
     )
-    root_commit = root_single_commit_template(
-        repo,
-        list(inventory["root_changed_files"]),
-        pointer_paths,
-        sign_mode,
-        resolved_sign_mode,
-    )
+    root_files = list(inventory["root_changed_files"])
+    units = build_coupled_units(root_files, pointer_paths)
+    expose_units = should_expose_units(split_mode, units)
+
     commits = list(submodule_commits)
-    if root_commit:
-        commits.append(root_commit)
-    return {
+    if expose_units and split_mode == "split":
+        commits.extend(root_split_commit_templates(repo, units, sign_mode, resolved_sign_mode))
+    else:
+        root_commit = root_single_commit_template(repo, root_files, pointer_paths, sign_mode, resolved_sign_mode)
+        if root_commit:
+            commits.append(root_commit)
+
+    payload: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "tool": "commit-skill",
         "repo": repo,
@@ -203,16 +239,20 @@ def build_plan(
         "commits": commits,
         "exclude": list(inventory["explicit_excluded_files"]),
         "coverage_baseline": {
-            "root_changed_files": list(inventory["root_changed_files"]),
-            "root_fingerprints": fingerprint_paths(repo, list(inventory["root_changed_files"])),
+            "root_changed_files": root_files,
+            "root_fingerprints": fingerprint_paths(repo, root_files),
             "explicit_excluded_files": list(inventory["explicit_excluded_files"]),
             "excluded_submodules": list(inventory.get("excluded_submodules", [])),
             "submodule_changes": submodule_changes,
             "required_pointer_updates": required_pointer_updates,
         },
         "notes": [
-            "默认固定提交边界：单项目一个根仓提交；多子模块时每个 dirty 子模块一个内部提交，父仓指针合并到一个根仓提交。",
+            "默认收敛为一个详尽的根仓原子提交；仅在跨子模块物理边界、改动明显正交互不相关或显式 split 时拆分为多提交。",
             "commit-session / apply-plan 会在执行前内部运行 coverage；独立 coverage 命令仅用于调试。",
             "Codex 与 Claude Code 均调用同一组 Python 脚本；差异只在外层 skill metadata。",
         ],
     }
+    if expose_units:
+        payload["candidate_units"] = units
+        payload["split_policy"] = "split" if split_mode == "split" else "auto-single-first"
+    return payload

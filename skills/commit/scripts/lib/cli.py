@@ -1,15 +1,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import hashlib
-import json
-import os
-import re
-import sys
-import tempfile
 from pathlib import Path
 
+from .cli_parsers import build_cli_parser
 from .coverage import load_plan_file, run_coverage_from_args, run_coverage_from_plan, validate_plan_file
 from .errors import ErrorCode, SkillError, error_payload, ok_payload
 from .executor import apply_plan
@@ -21,41 +15,34 @@ from .planner import build_plan
 from .postflight import build_postflight, capture_dirty_state
 from .preflight import cancel_preflight, finish_preflight, start_preflight
 from .process import repo_root
+from .session_io import (
+    FAST_MESSAGES_DIR,
+    FAST_MESSAGES_FILE_PATTERN,
+    MODEL_RETRY_COUNT,
+    allocate_temp_json,
+    canonical_value,
+    default_plan_file,
+    default_session_plan_file,
+    generate_custom_plan_with_retry,
+    maybe_write_output,
+    merge_session_messages,
+    model_failure_after_retries,
+    model_fallback_payload,
+    muted_stdin_echo,
+    read_session_messages,
+    validate_fast_messages_file,
+    write_json_file,
+    write_session_payload,
+)
 from .signing import detect_signing, signed_signing_context, unsigned_signing_context
 
 
-FAST_MESSAGES_FILE_PATTERN = re.compile(r"commit-messages-[A-Za-z0-9_-]{6,}\.json\Z")
-FAST_MESSAGES_DIR = Path("/tmp")
-MODEL_RETRY_COUNT = 2
-
-
-def maybe_write_output(payload: dict[str, object], out_path: str | None) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    if out_path:
-        Path(out_path).write_text(text + "\n", encoding="utf-8")
-    print(text)
-
-
-def write_json_file(payload: dict[str, object], out_path: str | None) -> None:
-    if not out_path:
-        return
-    Path(out_path).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def default_plan_file(repo: str) -> str:
-    repo_hash = hashlib.sha256(repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
-    return str(Path(tempfile.gettempdir(), f"commit-plan-{repo_hash}.json"))
-
-
-def allocate_temp_json(prefix: str) -> str:
-    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(FAST_MESSAGES_DIR))
-    os.close(fd)
-    return path
-
-
-def default_session_plan_file(repo: str) -> str:
-    repo_hash = hashlib.sha256(repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
-    return allocate_temp_json(f"commit-plan-{repo_hash}-")
+def _remove_temp_file(path: str) -> bool:
+    try:
+        Path(path).unlink()
+        return True
+    except OSError:
+        return False
 
 
 def plan_summary(plan_payload: dict[str, object], plan_file: str | None = None) -> dict[str, object]:
@@ -69,12 +56,12 @@ def plan_summary(plan_payload: dict[str, object], plan_file: str | None = None) 
                 "category": commit.get("category", ""),
                 "repo_path": commit["repo_path"],
                 "paths_count": len(commit["paths"]),
-                "paths_preview": commit["paths"][:4],
+                "paths_preview": commit["paths"][:6],
                 "type_hint": commit.get("type_hint", ""),
                 "title_hint": commit.get("title_hint", ""),
             }
         )
-    return {
+    summary: dict[str, object] = {
         "ok": plan_payload["ok"],
         "error_code": plan_payload["error_code"],
         "exit_code": plan_payload["exit_code"],
@@ -92,6 +79,10 @@ def plan_summary(plan_payload: dict[str, object], plan_file: str | None = None) 
         "message_only": True,
         "plan_editing_allowed": False,
     }
+    if "candidate_units" in plan_payload:
+        summary["split_policy"] = plan_payload.get("split_policy", "auto-single-first")
+        summary["candidate_unit_count"] = len(plan_payload["candidate_units"])
+    return summary
 
 
 def command_inventory(args: argparse.Namespace) -> int:
@@ -126,11 +117,7 @@ def command_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_snapshot_plan(
-    repo: str,
-    args: argparse.Namespace,
-    plan_file: str,
-) -> dict[str, object]:
+def build_snapshot_plan(repo: str, args: argparse.Namespace, plan_file: str) -> dict[str, object]:
     full_payload = ok_payload(
         **build_plan(
             repo,
@@ -143,20 +130,6 @@ def build_snapshot_plan(
     )
     write_json_file(full_payload, plan_file)
     return full_payload
-
-
-def validate_fast_messages_file(path: str) -> None:
-    message_path = Path(path)
-    if message_path.parent != FAST_MESSAGES_DIR or not FAST_MESSAGES_FILE_PATTERN.fullmatch(message_path.name):
-        raise SkillError(
-            ErrorCode.INVALID_ARGUMENT,
-            "fast-commit 的 --messages-file 必须位于 /tmp 且包含随机后缀",
-            {"messages_file": path, "expected": "/tmp/commit-messages-<random>.json"},
-        )
-
-
-def canonical_value(path: str) -> str:
-    return os.path.realpath(os.path.abspath(path))
 
 
 def signing_context_for_apply(repo: str, requested_sign_mode: str) -> dict[str, object]:
@@ -181,126 +154,66 @@ def apply_with_session_gates(
     return payload
 
 
-def merge_session_messages(
-    plan: dict[str, object],
-    message_payload: dict[str, object],
-    custom_model: bool,
-) -> dict[str, object]:
+def _complete_noop_session(
+    args: argparse.Namespace,
+    validated_plan: dict[str, object],
+    initial_state: dict[str, dict[str, object]],
+    plan_file: str,
+    auto_plan_file: bool,
+) -> int:
+    preflight_run = start_preflight(validated_plan)
     try:
-        return merge_message_file(plan, message_payload)
-    except SkillError as exc:
-        if custom_model and exc.code in {ErrorCode.PLAN_FILE_INVALID, ErrorCode.MESSAGE_FILE_INVALID}:
-            raise SkillError(
-                ErrorCode.MODEL_REQUEST_FAILED,
-                "自定义模型返回的 message JSON 未通过 schema 校验",
-                {"reason": exc.message},
-            ) from exc
+        payload = apply_with_session_gates(validated_plan, {}, args.sign_mode, preflight_run, initial_state)
+    except Exception:
+        cancel_preflight(preflight_run)
         raise
-
-
-def generate_custom_plan_with_retry(
-    plan: dict[str, object],
-    config,
-    message_template: dict[str, object],
-    retry_count: int = MODEL_RETRY_COUNT,
-) -> tuple[dict[str, object] | None, dict[str, object] | None, list[SkillError]]:
-    """Try custom message generation, including schema merge, before host fallback."""
-    failures: list[SkillError] = []
-    for _ in range(retry_count + 1):
-        try:
-            message_payload = generate_messages(config, message_template)
-            merged_plan = merge_session_messages(plan, message_payload, custom_model=True)
-            return merged_plan, message_payload, failures
-        except SkillError as exc:
-            if exc.code != ErrorCode.MODEL_REQUEST_FAILED:
-                raise
-            failures.append(exc)
-    return None, None, failures
-
-
-def model_fallback_payload(failures: list[SkillError]) -> dict[str, object]:
-    last_failure = failures[-1]
-    return {
-        "phase": "fallback",
-        "ok": True,
-        "error_code": ErrorCode.OK.name,
-        "exit_code": int(ErrorCode.OK),
-        "message_source": "stdin",
-        "fallback_from": "custom-model",
-        "fallback_to": "stdin",
-        "model_attempts": len(failures),
-        "retry_count": max(0, len(failures) - 1),
-        "model_error_code": last_failure.name,
-        "message": "自定义模型连续失败，现交回宿主 AI 生成 message JSON",
-    }
-
-
-def model_failure_after_retries(failures: list[SkillError]) -> SkillError:
-    last_failure = failures[-1]
-    return SkillError(
-        ErrorCode.MODEL_REQUEST_FAILED,
-        "自定义模型连续失败，已达到重试上限；require-custom-model 禁止回退",
-        {
-            "attempts": len(failures),
-            "retry_count": max(0, len(failures) - 1),
-            "fallback": "disabled",
-            "last_error_code": last_failure.name,
-        },
-    )
-
-
-def write_session_payload(payload: dict[str, object], out_path: str | None = None) -> None:
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    if out_path:
-        Path(out_path).write_text(text + "\n", encoding="utf-8")
-    print(text, flush=True)
-
-
-@contextmanager
-def muted_stdin_echo():
-    if not sys.stdin.isatty():
-        yield
-        return
-    try:
-        import termios
-
-        fd = sys.stdin.fileno()
-        attributes = termios.tcgetattr(fd)
-        muted = attributes.copy()
-        muted[3] &= ~termios.ECHO
-        termios.tcsetattr(fd, termios.TCSADRAIN, muted)
-    except (ImportError, OSError):
-        yield
-        return
-    try:
-        yield
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, attributes)
+        plan_removed = _remove_temp_file(plan_file) if auto_plan_file else False
+    payload.update(
+        {
+            "phase": "complete",
+            "plan_file": plan_file,
+            "plan_file_removed": plan_removed,
+            "noop": True,
+        }
+    )
+    write_session_payload(payload, args.out)
+    return 0
 
 
-def read_session_messages() -> dict[str, object]:
-    chunks: list[str] = []
-    with muted_stdin_echo():
-        for line in sys.stdin:
-            chunks.append(line)
-            try:
-                payload = json.loads("".join(chunks))
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                raise SkillError(ErrorCode.MESSAGE_FILE_INVALID, "session messages JSON 顶层必须为对象")
-            return payload
-    raise SkillError(ErrorCode.MESSAGE_FILE_INVALID, "commit-session 未收到 messages JSON")
+def _resolve_session_plan(
+    args: argparse.Namespace,
+    validated_plan: dict[str, object],
+    model_config,
+    message_template: dict[str, object],
+) -> tuple[dict[str, object], dict[str, object], str, dict[str, object] | None]:
+    if not model_config:
+        message_payload = read_session_messages()
+        plan = merge_session_messages(validated_plan, message_payload, custom_model=False)
+        return plan, message_payload, "stdin", None
+
+    plan, message_payload, failures = generate_custom_plan_with_retry(
+        validated_plan,
+        model_config,
+        message_template,
+        generator=generate_messages,
+    )
+    if plan is not None and message_payload is not None:
+        return plan, message_payload, "custom-model", None
+
+    if getattr(args, "require_custom_model", False):
+        raise model_failure_after_retries(failures)
+    fallback = model_fallback_payload(failures)
+    write_session_payload(fallback, args.out)
+    message_payload = read_session_messages()
+    plan = merge_session_messages(validated_plan, message_payload, custom_model=False)
+    return plan, message_payload, "stdin", fallback
 
 
 def command_plan(args: argparse.Namespace) -> int:
     repo = repo_root(args.repo)
     plan_file = args.out or default_plan_file(repo)
-    full_payload = build_snapshot_plan(
-        repo,
-        args,
-        plan_file,
-    )
+    full_payload = build_snapshot_plan(repo, args, plan_file)
     if getattr(args, "summary_only", False):
         maybe_write_output(plan_summary(full_payload, plan_file), None)
         return 0
@@ -312,11 +225,7 @@ def command_prepare(args: argparse.Namespace) -> int:
     """Build the immutable plan and the AI-only message template in one pass."""
     repo = repo_root(args.repo)
     plan_file = args.out or default_plan_file(repo)
-    full_payload = build_snapshot_plan(
-        repo,
-        args,
-        plan_file,
-    )
+    full_payload = build_snapshot_plan(repo, args, plan_file)
     template = build_message_template(full_payload)
     maybe_write_output(
         {
@@ -337,18 +246,13 @@ def command_fast_commit(args: argparse.Namespace) -> int:
     repo = repo_root(args.repo)
     plan_file = args.plan_file or default_plan_file(repo)
     validate_fast_messages_file(args.messages_file)
-    message_path = args.messages_file
-    if canonical_value(plan_file) == canonical_value(message_path):
+    if canonical_value(plan_file) == canonical_value(args.messages_file):
         raise SkillError(
             ErrorCode.INVALID_ARGUMENT,
             "--plan-file 与 --messages-file 不得指向同一路径",
             {"plan_file": plan_file, "messages_file": args.messages_file},
         )
-    full_payload = build_snapshot_plan(
-        repo,
-        args,
-        plan_file,
-    )
+    full_payload = build_snapshot_plan(repo, args, plan_file)
     initial_state = capture_dirty_state(repo, full_payload["inventory"])
     preflight_run = start_preflight(full_payload)
     try:
@@ -376,35 +280,24 @@ def command_commit_session(args: argparse.Namespace) -> int:
             {"hint": "请在导出环境变量的全新 login shell 中重试，或重启 Codex/Claude"},
         )
     repo = repo_root(args.repo)
+    auto_plan_file = not bool(args.plan_file)
     plan_file = args.plan_file or default_session_plan_file(repo)
-    full_payload = build_snapshot_plan(repo, args, plan_file)
-    validated_plan = validate_plan_file(full_payload, require_messages=False)
-    initial_state = capture_dirty_state(repo, full_payload["inventory"])
+    try:
+        full_payload = build_snapshot_plan(repo, args, plan_file)
+        validated_plan = validate_plan_file(full_payload, require_messages=False)
+        initial_state = capture_dirty_state(repo, full_payload["inventory"])
+        if not full_payload["commits"]:
+            return _complete_noop_session(args, validated_plan, initial_state, plan_file, auto_plan_file)
 
-    if not full_payload["commits"]:
+        message_template = build_message_template(full_payload)
         preflight_run = start_preflight(validated_plan)
-        try:
-            sign_context = {}
-            payload = apply_with_session_gates(
-                validated_plan,
-                sign_context,
-                args.sign_mode,
-                preflight_run,
-                initial_state,
-            )
-        except Exception:
-            cancel_preflight(preflight_run)
-            raise
-        payload.update({"phase": "complete", "plan_file": plan_file, "noop": True})
-        write_session_payload(payload, args.out)
-        return 0
+    except Exception:
+        if auto_plan_file:
+            _remove_temp_file(plan_file)
+        raise
 
-    message_template = build_message_template(full_payload)
-    preflight_run = start_preflight(validated_plan)
     messages_file = allocate_temp_json("commit-messages-")
-    message_source = "custom-model" if model_config else "stdin"
-    message_fallback: dict[str, object] | None = None
-    prepared = {
+    prepared: dict[str, object] = {
         "phase": "prepared",
         "ok": True,
         "error_code": ErrorCode.OK.name,
@@ -414,30 +307,19 @@ def command_commit_session(args: argparse.Namespace) -> int:
         "summary": plan_summary(full_payload, plan_file),
         "message_template": message_template,
         "preflight": preflight_run.prepared_summary(),
-        "message_source": message_source,
+        "message_source": "custom-model" if model_config else "stdin",
     }
     if model_config:
         prepared["model_config"] = model_config.public_summary()
     write_session_payload(prepared, args.out)
 
     try:
-        if model_config:
-            plan, message_payload, failures = generate_custom_plan_with_retry(
-                validated_plan,
-                model_config,
-                message_template,
-            )
-            if plan is None or message_payload is None:
-                if getattr(args, "require_custom_model", False):
-                    raise model_failure_after_retries(failures)
-                message_fallback = model_fallback_payload(failures)
-                write_session_payload(message_fallback, args.out)
-                message_source = "stdin"
-                message_payload = read_session_messages()
-                plan = merge_session_messages(validated_plan, message_payload, custom_model=False)
-        else:
-            message_payload = read_session_messages()
-            plan = merge_session_messages(validated_plan, message_payload, custom_model=False)
+        plan, message_payload, message_source, message_fallback = _resolve_session_plan(
+            args,
+            validated_plan,
+            model_config,
+            message_template,
+        )
         write_json_file(message_payload, messages_file)
         sign_context = signing_context_for_apply(repo, args.sign_mode)
         payload = apply_with_session_gates(plan, sign_context, args.sign_mode, preflight_run, initial_state)
@@ -445,15 +327,13 @@ def command_commit_session(args: argparse.Namespace) -> int:
         cancel_preflight(preflight_run)
         raise
     finally:
-        try:
-            Path(messages_file).unlink()
-            messages_file_removed = True
-        except OSError:
-            messages_file_removed = False
+        messages_file_removed = _remove_temp_file(messages_file)
+        plan_file_removed = _remove_temp_file(plan_file) if auto_plan_file else False
     payload.update(
         {
             "phase": "complete",
             "plan_file": plan_file,
+            "plan_file_removed": plan_file_removed,
             "messages_file": messages_file,
             "messages_file_removed": messages_file_removed,
             "message_source": message_source,
@@ -551,150 +431,21 @@ def command_commit(args: argparse.Namespace) -> int:
     return 0
 
 
-def add_common_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--out")
-
-
-def add_inventory_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("inventory", help="Collect repo inventory")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--split-mode", choices=["auto", "single", "split"], default="auto")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_inventory)
-
-
-def add_doctor_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("doctor", help="Show effective custom model configuration without exposing the API key")
-    parser.add_argument("--probe", action="store_true", help="Send a minimal prompt and require the exact response ok")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_doctor)
-
-
-def add_plan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("plan", help="Build editable commit plan JSON")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--split-mode", choices=["auto", "single", "split"], default="auto")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    parser.add_argument("--summary-only", action="store_true")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_plan)
-
-
-def add_prepare_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser(
-        "prepare",
-        help="Build the immutable plan and AI message template in one invocation",
-    )
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--split-mode", choices=["auto", "single", "split"], default="auto")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_prepare)
-
-
-def add_fast_commit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser(
-        "fast-commit",
-        help="Prepare a fresh snapshot and apply an AI-generated message in one invocation",
-    )
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--messages-file", required=True)
-    parser.add_argument("--plan-file")
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--split-mode", choices=["auto", "single", "split"], default="auto")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_fast_commit)
-
-
-def add_commit_session_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser(
-        "commit-session",
-        help="Prepare a snapshot, wait for one AI message JSON, then commit in the same process",
-    )
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--plan-file")
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--split-mode", choices=["auto", "single", "split"], default="auto")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    parser.add_argument(
-        "--require-custom-model",
-        action="store_true",
-        help="Require the configured OpenAI-compatible backend; never wait for host-AI stdin",
-    )
-    add_common_flags(parser)
-    parser.set_defaults(func=command_commit_session)
-
-
-def add_coverage_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("coverage", help="Audit coverage by args or plan-file")
-    parser.add_argument("--repo")
-    parser.add_argument("--planned", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--plan-file")
-    parser.add_argument("--messages-file")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_coverage)
-
-
-def add_message_template_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("message-template", help="Emit fixed candidate commits for AI message generation only")
-    parser.add_argument("--plan-file", required=True)
-    add_common_flags(parser)
-    parser.set_defaults(func=command_message_template)
-
-
-def add_apply_plan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("apply-plan", help="Execute a finalized plan JSON")
-    parser.add_argument("--plan-file", required=True)
-    parser.add_argument("--messages-file")
-    parser.add_argument("--repo")
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_apply_plan)
-
-
-def add_commit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    parser = sub.add_parser("commit", help="Execute a single commit without a separate plan file")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--file", action="append", required=True, default=[])
-    parser.add_argument(
-        "--type",
-        required=True,
-        choices=["feat", "fix", "docs", "refactor", "test", "chore", "style", "perf"],
-    )
-    parser.add_argument("--title", required=True)
-    parser.add_argument("--bullet", action="append", default=[])
-    parser.add_argument("--sign-mode", choices=["auto", "signed", "unsigned"], default="auto")
-    parser.add_argument("--dry-run", action="store_true")
-    add_common_flags(parser)
-    parser.set_defaults(func=command_commit)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Hybrid helper for the commit skill")
-    sub = parser.add_subparsers(dest="command", required=True)
-    add_inventory_parser(sub)
-    add_doctor_parser(sub)
-    add_plan_parser(sub)
-    add_prepare_parser(sub)
-    add_fast_commit_parser(sub)
-    add_commit_session_parser(sub)
-    add_coverage_parser(sub)
-    add_message_template_parser(sub)
-    add_apply_plan_parser(sub)
-    add_commit_parser(sub)
-    return parser
+    return build_cli_parser(
+        {
+            "inventory": command_inventory,
+            "doctor": command_doctor,
+            "plan": command_plan,
+            "prepare": command_prepare,
+            "fast-commit": command_fast_commit,
+            "commit-session": command_commit_session,
+            "coverage": command_coverage,
+            "message-template": command_message_template,
+            "apply-plan": command_apply_plan,
+            "commit": command_commit,
+        }
+    )
 
 
 def main() -> int:
@@ -703,5 +454,8 @@ def main() -> int:
     try:
         return args.func(args)
     except SkillError as exc:
-        maybe_write_output(error_payload(exc), getattr(args, "out", None))
+        if getattr(args, "command", None) == "commit-session":
+            write_session_payload(error_payload(exc), getattr(args, "out", None))
+        else:
+            maybe_write_output(error_payload(exc), getattr(args, "out", None))
         return int(exc.code)

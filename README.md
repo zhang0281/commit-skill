@@ -1,13 +1,14 @@
 # commit-skill
 
-用于托管 `commit` 技能的独立 GitHub 仓库；现约束为**只提交执行 `$commit` 当下扫描到的路径与内容快照**。
+用于托管 `commit` 技能的独立 GitHub 仓库；现约束为**只提交执行 `$commit` 当下扫描到的路径与内容快照**，并**默认收敛为 1 个详尽的原子提交**（仅在跨子模块物理边界、改动明显正交互不相关、或用户显式要求拆分时才拆为多提交）。
 
 ## 目录结构
 
 ```text
 commit-skill/
 ├── README.md
-├── .commit-skill.json       # 可选：session 内并行运行的 preflight tests
+├── DESIGN.md
+├── .commit-skill.json       # 可选：session 内并行运行的仓库根级 preflight tests
 ├── .claude-plugin/
 │   └── marketplace.json
 └── skills/
@@ -24,23 +25,39 @@ commit-skill/
         ├── scripts/
         │   ├── commit_skill.py
         │   └── lib/
+        │       ├── cli.py
+        │       ├── cli_parsers.py
+        │       ├── coverage.py
+        │       ├── errors.py
+        │       ├── executor.py
+        │       ├── inventory.py
+        │       ├── messages.py
+        │       ├── model_backend.py
+        │       ├── model_config.py
+        │       ├── models.py
+        │       ├── planner.py
+        │       ├── postflight.py
         │       ├── preflight.py
-        │       └── postflight.py
+        │       ├── process.py
+        │       ├── session_io.py
+        │       ├── signing.py
+        │       └── units.py
         └── tests/
 ```
 
 ## 架构
 
-本仓库的 `commit` skill 采用 **AI 仅生成 commit message + 脚本执行** 的混合模式：
+本仓库的 `commit` skill 采用 **AI 仅负责语义 message（及可选 `unit_ids` 桶归并）+ 脚本全权执行** 的混合模式：
 
-- **AI**：只填写固定 candidate commits 的 `type/title/bullets`
-- **脚本**：负责 inventory、candidate 固化、semantic diff、message merge、preflight、coverage、submodule、签名、`git commit`、验签与最终 clean-tree/fingerprint 核验
-- **提交责任边界**：外层 AI 启动一次 `commit-session` 后只回写 message JSON；真正的 `prepare`、coverage、`git add/commit` 均由同一脚本进程执行
-- **默认 fast path**：`commit-session` 先固化 snapshot 并输出 template，AI 回写 messages JSON 后，同一进程完成 merge、coverage 与真实提交
-- **固定 commit 数**：
-  - 单项目根仓改动：1 个 commit
-  - 多子模块改动：每个 dirty submodule 1 个 internal commit，另加 1 个根仓 pointer commit
-- **message coverage audit**：`message-template` 会给出 `must_cover`，`apply-plan` 若发现 title/bullets 未覆盖关键变更面，会自动补齐必要 bullets
+- **AI**：负责填写 `type/title/bullets`；当模板给出 `candidate_units` 时，可在正交无关改动或显式 `--split-mode split` 下通过 `unit_ids` 归并拆分，但绝不直接编辑真实文件路径。
+- **脚本**：负责 inventory、同源耦合单元固化、两级水位均分 `semantic_diff`、message merge、preflight、coverage、submodule 顺序、独立临时索引提交、签名、验签与最终 clean-tree/fingerprint 核验。
+- **默认单提交优先（Convergent Single-First）**：
+  - `split_mode=auto`（默认）：内聚改动直接固定为 1 个根仓 commit（`repo:single`），通过全文件 `diff_summary.outline` + 公平配额 diff 写出详尽的多条语义 bullets；当检测到多个独立功能模块时开放 `candidate_units`，默认仍收敛为 1 个原子提交，仅在改动明显正交、无法诚实共用单一标题时按 `unit_ids` 拆分为多个根仓提交。
+  - `split_mode=split`（显式分开提交）：按同源耦合单元（源码自动吸附对应单测）预拆为多个候选提交，支持按 `id` 填写或用 `unit_ids` 二次归并。
+  - `split_mode=single`（显式合并提交）：根仓强制固定为 1 个 commit。
+  - 子模块物理边界：每个 dirty submodule 固定 1 个 `submodule_internal` commit，并在根仓记录 gitlink 更新。
+- **message 兜底机制**：AI 已提供语义 `bullets` 时优先保留语义表达；仅当 `bullets` 为空时由 `message_coverage_audit` 自动补齐结构性兜底说明。
+- **独立临时索引隔离**：`preflight` 与 `executor` 均基于 `HEAD` 初始化独立临时 Git index 暂存本次目标路径，预先 `git add` 但被排除的文件绝不会被顺带提交，提交失败也不会污染主 `.git/index`。
 - **单次快照原则**：`coverage_baseline` 固定本轮 `$commit` 起手时的路径与 fingerprint；后续新路径或同路径内容漂移不会被顺带提交。
 - **渐进披露**：`SKILL.md` 只保留主流程，schema / signing / submodule / error codes / safety 细则拆入 `skills/commit/references/`。
 
@@ -54,7 +71,7 @@ commit-skill/
 - `$commit 只提交 src/api.py`：首 token 不是保留子命令，继续走原有自然语言提交路由。
 - 要提交名为 `doctor` 的路径，请写 `$commit 提交 doctor`，避免与诊断子命令混淆。
 
-这属于 skill-level 路由，并非 zsh shell 的 Tab completion；后者需要另行提供 shell completion 函数。当前只把 `doctor` 暴露为 `$commit` 一级子命令，其余脚本命令仍按“脚本子命令”章节直接调用。
+这属于 skill-level 路由，并非 zsh shell 的 Tab completion；当前只把 `doctor` 暴露为 `$commit` 一级子命令，其余脚本命令仍按“脚本子命令”章节直接调用。
 
 ## 可选模型配置
 
@@ -66,7 +83,7 @@ export commit_key='your-api-key'
 export commit_model='your-model'
 ```
 
-可选 `commit_timeout`（默认 90 秒，最大 600 秒）；同时支持对应的大写 `COMMIT_*` 别名。三项 `url/key/model` 齐全才启用 custom backend；全部未设置则完全保持现有逻辑，部分设置或非法值会以 `MODEL_CONFIG_INVALID` fail closed。环境变量必须 `export`，否则 Python 子进程不可见。
+可选 `commit_timeout`（默认 90 秒，最大 600 秒）；同时支持对应的大写 `COMMIT_*` 别名。三项 `url/key/model` 齐全才启用 custom backend；全部未设置则保持宿主 stdin 逻辑，部分设置或非法值会以 `MODEL_CONFIG_INVALID` fail closed。
 
 诊断（API key 只显示脱敏 preview）：
 
@@ -75,17 +92,7 @@ python3 "$COMMIT_SKILL_SCRIPT" doctor --json
 python3 "$COMMIT_SKILL_SCRIPT" doctor --probe --json
 ```
 
-普通 `doctor` 只做本地配置检查，不发送网络请求。`mode=existing` 表示使用宿主 stdin；`mode=custom-api` 且 `active=true` 表示静态配置有效。显式 `doctor --probe` 会发送一个不含仓库内容的极短 Chat Completions 请求，并要求模型严格回复小写 `ok`；成功时返回 `probe.status=passed`，未配置 custom backend 时为 `skipped`，请求或响应不符则返回 `MODEL_REQUEST_FAILED`。
-
-该配置不改变已启动的 Codex/Claude 外层模型；真正执行 `commit-session` 时会向自定义 endpoint 发送仓库 message template/diff 摘要，需由操作者确认数据边界。请求、响应或 message schema 失败会重试 2 次（共最多 3 次）；仍失败时输出 `phase=fallback` 并交回宿主 AI，未配置变量则直接交给宿主 AI。
-
-`commit-session` 在 custom backend 成功时，message 生成由配置 endpoint 完成；inventory、coverage、signing、commit 与 postflight 均为本地确定性脚本，不再另调模型。若 custom model 三次失败，默认会通过 `phase=fallback` 回到宿主 AI；若要把环境变量未继承或模型失败也视为硬失败，可使用 `--require-custom-model`：
-
-```bash
-zsh -lic 'python3 "$HOME/.codex/skills/commit/scripts/commit_skill.py" commit-session --repo . --require-custom-model --json'
-```
-
-修改 `zshrc` 后，已启动的 Codex/Claude 进程不会刷新环境；请重启宿主，或在新的 login shell 中执行命令。未配置变量时 `commit-session` 会直接使用 `message_source=stdin`；配置模型连续失败时，脚本会先发出 `phase=fallback`，再由宿主 AI 回写 message。
+普通 `doctor` 只做本地配置检查，不发送网络请求。显式 `doctor --probe` 发送不含仓库内容的极短请求并要求严格回复小写 `ok`。请求、响应或 message schema 失败会重试 2 次（共最多 3 次）；仍失败时输出 `phase=fallback` 交回宿主 AI，加 `--require-custom-model` 则直接以 `MODEL_REQUEST_FAILED` 终止。
 
 ## 兼容性
 
@@ -95,39 +102,34 @@ zsh -lic 'python3 "$HOME/.codex/skills/commit/scripts/commit_skill.py" commit-se
 
 ## 默认工作流
 
-1. `commit-session --repo .`：在可保持 stdin 的持久交互进程中启动脚本并固化 snapshot，输出 `phase=prepared` 与 message template；一次性 exec 若关闭 stdin，不适用于此步骤
-2. AI 通过同一进程 stdin 回写允许填写的 `id/type/title/bullets`；messages 文件由脚本放入 `/tmp/commit-messages-<random>.json`
-3. 同一进程输出 `phase=complete`，完成 merge、preflight、coverage、签名、实际提交、验签和最终 inventory
-4. 宿主不支持保持 stdin，或首轮返回 `commit-session 未收到 messages JSON` 时，依据 template 写入新的 `/tmp/commit-messages-<random>.json`，退回 `fast-commit --messages-file ...`；等待其 `phase=complete`
+1. `commit-session --repo .`：在可保持 stdin 的持久交互进程中启动脚本并固化 snapshot，输出 `phase=prepared` 与 message template（内含 `diff_summary.outline` 与公平配额 `semantic_diff`）
+2. AI 通过同一进程 stdin 回写允许填写的 `id/type/title/bullets`（或在 `candidate_units` 场景下使用 `unit_ids` 归并拆分）；无需末尾强制换行也可被流式解析，临时 plan/messages 文件在会话结束时自动清理
+3. 同一进程输出 `phase=complete`，基于独立临时索引完成 merge、preflight、coverage、签名、实际提交、验签、主索引同步和最终 inventory
+4. 宿主不支持保持 stdin，或首轮返回 `commit-session 未收到 messages JSON` 时，依据 template 写入新的 `/tmp/commit-messages-<random>.json`，退回 `fast-commit --messages-file ...`
 
-无改动时，`commit-session` 直接输出 `phase=complete` + `noop`，不等待 stdin，也不做无意义的 GPG signing probe。
+无改动时，`commit-session` 直接输出 `phase=complete` + `noop`，不等待 stdin，也不做 GPG signing probe。
 
-默认不需要外围 `git diff`、tests、coverage、inventory 或验签调用：`phase=prepared` 已携带有界 semantic diff，`phase=complete` 已携带 `preflight` 与 `postflight`。仓库可用 `.commit-skill.json` 的 `preflight.commands[].argv` 配置 tests；这些命令在等待 AI message 时并行执行。`git diff --check` 始终使用临时 index 自动执行，不改变真实 staging。
-
-已暂存删除的缓存文件即使在磁盘上重新生成，只要它已被忽略，脚本仍提交删除并保留本地缓存。预检查和实际提交使用相同的暂存逻辑；已删除且未重新生成的文件也能正常提交。
-
-已跟踪文件位于被忽略的目录（如 `.code-abyss/` 或 `__pycache__/`）时，脚本按固定快照使用 `git add --update` 暂存；新文件仍经过普通忽略检查，不强制添加缓存，也不扩大提交范围。
+已暂存删除的缓存文件即使在磁盘上重新生成，只要它已被忽略，脚本仍提交删除并保留本地缓存；已跟踪文件位于被忽略目录（如 `.code-abyss/` 或 `__pycache__/`）时，脚本按固定快照使用 `git add --update` 暂存；未跟踪符号链接只记录链接目标而不解引用外部文件内容。
 
 ## message-only 硬限制
 
-- AI 不得修改：
+- AI 不得直接修改或传入：
   - `paths`
   - `repo_path`
   - `sign_mode`
   - `coverage_baseline`
-  - commit 条目数量与顺序
-- `messages-file` 若缺 id、多 id、非法字段、非法 type、空 title，脚本直接拒绝执行
+- 使用 `id` 时须与计划候选集合及顺序一致；使用 `unit_ids` 时须对 `candidate_units` 构成不重不漏的精确集合划分，且 `submodule-internal:*` 必须保持原顺序在前
 - `apply-plan` 会在真正提交前自动执行 coverage；快照外路径、重复路径、pointer 顺序错误、fingerprint drift 一律拦截
 
 ## 脚本子命令
 
 - `inventory`：调试库存信息
-- `plan`：生成可编辑计划 JSON
-- `prepare`：一次生成固定计划与 AI message template（模板调试路径）
+- `plan`：生成结构化计划 JSON
+- `prepare`：一次生成计划与 AI message template（模板调试路径）
 - `fast-commit`：消费 AI messages JSON，一次完成 prepare 与最终提交
 - `commit-session`：单进程输出 template、接收 AI message 并完成最终提交（默认 fast path）
 - `doctor`：查看 custom model 环境变量的生效状态（脱敏）；`--probe` 做严格 `ok` 实际探测
-- `message-template`：生成 AI 专用的最小 message JSON 模板
+- `message-template`：生成 AI 专用的 message JSON 模板
 - `coverage`：按参数或 plan JSON 执行覆盖校验
 - `apply-plan`：执行最终计划
 - `commit`：直接执行单个 commit（调试用途）
@@ -140,10 +142,3 @@ python3 -m unittest discover -s skills/commit/tests -p 'test_*.py'
 
 - `skills/commit/tests/test_golden.py`：对 `plan` 与 `message-template` 的稳定 JSON 输出做 golden snapshot 校验
 - `skills/commit/tests/golden/`：保存归一化后的参考输出，避免重构后行为无意漂移
-
-## 说明
-
-- `commit-session` 子命令是 `$commit` 默认流程；`fast-commit`、`plan` 与 `prepare` 仍可单独用于调试
-- include/exclude 同时作用于 root 与 submodule path
-- 统一错误码便于 Codex 与 Claude Code 都稳定消费脚本结果
-- `sign-mode=unsigned` 会以 `git -c commit.gpgsign=false commit` 强制覆盖仓库/全局签名配置；`sign-mode=signed` 直接尝试并验签；`auto` 仍保留探测与 fallback
