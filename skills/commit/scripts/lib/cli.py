@@ -6,7 +6,7 @@ from pathlib import Path
 from .cli_parsers import build_cli_parser
 from .coverage import load_plan_file, run_coverage_from_args, run_coverage_from_plan, validate_plan_file
 from .errors import ErrorCode, SkillError, error_payload, ok_payload
-from .executor import apply_plan
+from .executor import apply_plan, ensure_plan_git_writable
 from .inventory import build_inventory, changed_file_paths, expand_targets, fingerprint_paths
 from .messages import build_message_template, load_message_file, merge_message_file
 from .model_backend import generate_messages, probe_model
@@ -253,6 +253,8 @@ def command_fast_commit(args: argparse.Namespace) -> int:
             {"plan_file": plan_file, "messages_file": args.messages_file},
         )
     full_payload = build_snapshot_plan(repo, args, plan_file)
+    if full_payload.get("commits"):
+        ensure_plan_git_writable(full_payload)
     initial_state = capture_dirty_state(repo, full_payload["inventory"])
     preflight_run = start_preflight(full_payload)
     try:
@@ -289,6 +291,7 @@ def command_commit_session(args: argparse.Namespace) -> int:
         if not full_payload["commits"]:
             return _complete_noop_session(args, validated_plan, initial_state, plan_file, auto_plan_file)
 
+        ensure_plan_git_writable(validated_plan)
         message_template = build_message_template(full_payload)
         preflight_run = start_preflight(validated_plan)
     except Exception:

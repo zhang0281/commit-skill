@@ -46,5 +46,7 @@ Never perform:
 ## Isolation & failure hygiene
 
 - Both preflight and executor build each commit inside a private temporary `GIT_INDEX_FILE` seeded from `HEAD`. Pre-staged files excluded by `--include` / `--exclude` are never included in the commit and remain intact in the real `.git/index`.
+- `preflight` additionally isolates `GIT_OBJECT_DIRECTORY` into the temporary directory while keeping the real object store in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so `git diff --cached --check` never writes loose blobs into `.git/objects` (root or submodules) and works even against a read-only `.git`.
+- Write flows (`commit-session`, `fast-commit`, `apply-plan`, non-dry-run `commit`) verify `.git` / `objects` / `refs` writability upfront and fail fast with `GIT_DIR_READONLY` before invoking model endpoints or waiting for stdin.
 - Preserve an existing staged deletion when the same path reappears as an ignored untracked file; leave the local generated file intact on disk.
 - If `git commit` fails, the temporary index directory is discarded automatically, leaving the real `.git/index` untouched.

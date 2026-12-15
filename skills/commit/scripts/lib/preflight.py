@@ -99,7 +99,12 @@ def _candidate_paths(plan: dict[str, object]) -> dict[str, list[str]]:
 def _diff_check(repo: str, paths: list[str]) -> dict[str, object]:
     if not paths:
         return {"repo_path": repo, "paths": [], "passed": True, "output": ""}
-    with isolated_index_env(repo, os.environ.copy(), ErrorCode.PREFLIGHT_FAILED) as isolated_env:
+    with isolated_index_env(
+        repo,
+        os.environ.copy(),
+        ErrorCode.PREFLIGHT_FAILED,
+        isolate_objects=True,
+    ) as isolated_env:
         stage_paths(repo, paths, isolated_env, ErrorCode.PREFLIGHT_FAILED)
         args = ["diff", "--cached", "--check"]
         if head_exists(repo):

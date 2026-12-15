@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -150,3 +151,78 @@ class PreflightTest(unittest.TestCase):
         with self.assertRaises(SkillError) as ctx:
             start_preflight(self.plan())
         self.assertEqual(ctx.exception.code, ErrorCode.PREFLIGHT_FAILED)
+
+    def test_diff_check_isolates_objects_and_succeeds_with_readonly_git_dir(self) -> None:
+        (self.repo / "a.txt").write_text("updated\n", encoding="utf-8")
+        (self.repo / "b.txt").write_text("brand new\n", encoding="utf-8")
+        git_dir = self.repo / ".git"
+        objects_dir = git_dir / "objects"
+        before_objects = sorted(str(p.relative_to(objects_dir)) for p in objects_dir.rglob("*"))
+
+        os.chmod(objects_dir, 0o555)
+        os.chmod(git_dir, 0o555)
+        try:
+            payload = finish_preflight(start_preflight(self.plan(["a.txt", "b.txt"])))
+            self.assertTrue(payload["passed"])
+        finally:
+            os.chmod(git_dir, 0o755)
+            os.chmod(objects_dir, 0o755)
+
+        after_objects = sorted(str(p.relative_to(objects_dir)) for p in objects_dir.rglob("*"))
+        self.assertEqual(after_objects, before_objects)
+
+    def test_diff_check_isolates_submodule_objects_when_readonly(self) -> None:
+        child_src = Path(self.tempdir.name) / "child_src"
+        child_src.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(child_src)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(child_src), "config", "commit.gpgsign", "false"], check=True)
+        subprocess.run(["git", "-C", str(child_src), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(child_src), "config", "user.name", "Test"], check=True)
+        (child_src / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(child_src), "add", "mod.py"], check=True)
+        subprocess.run(["git", "-C", str(child_src), "commit", "-m", "init child"], check=True, capture_output=True)
+
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "protocol.file.allow=always", "submodule", "add", str(child_src), "vendor/child"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "add submodule"], check=True, capture_output=True)
+
+        sub_repo = self.repo / "vendor/child"
+        (sub_repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+        (sub_repo / "new_mod.py").write_text("y = 3\n", encoding="utf-8")
+        sub_git_dir = Path(
+            subprocess.run(["git", "-C", str(sub_repo), "rev-parse", "--git-dir"], capture_output=True, text=True, check=True).stdout.strip()
+        )
+        if not sub_git_dir.is_absolute():
+            sub_git_dir = (sub_repo / sub_git_dir).resolve()
+        sub_objects_dir = sub_git_dir / "objects"
+        before_objects = sorted(str(p.relative_to(sub_objects_dir)) for p in sub_objects_dir.rglob("*"))
+
+        os.chmod(sub_objects_dir, 0o555)
+        os.chmod(sub_git_dir, 0o555)
+        try:
+            plan = {
+                "repo": str(self.repo),
+                "coverage_baseline": {
+                    "root_changed_files": [],
+                    "required_pointer_updates": ["vendor/child"],
+                    "submodule_changes": [
+                        {
+                            "path": "vendor/child",
+                            "repo_path": str(sub_repo),
+                            "changed_files": ["mod.py", "new_mod.py"],
+                        }
+                    ],
+                },
+                "commits": [{"repo_path": str(sub_repo), "paths": ["mod.py", "new_mod.py"]}],
+            }
+            payload = finish_preflight(start_preflight(plan))
+            self.assertTrue(payload["passed"])
+        finally:
+            os.chmod(sub_git_dir, 0o755)
+            os.chmod(sub_objects_dir, 0o755)
+
+        after_objects = sorted(str(p.relative_to(sub_objects_dir)) for p in sub_objects_dir.rglob("*"))
+        self.assertEqual(after_objects, before_objects)

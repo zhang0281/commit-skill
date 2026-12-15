@@ -32,8 +32,10 @@
    - AI 提供非空语义 `bullets` 时完整保留语义表达，跳过结构性模板词追加；
    - 仅当 `bullets` 为空时，由 `apply_message_coverage()` 自动补齐结构性兜底说明并记录 `message_coverage_audit`。
 
-5. **基于 `HEAD` 独立临时索引的提交隔离事务**
+5. **基于 `HEAD` 独立临时索引的提交隔离事务与 preflight 零写对象库**
    - `preflight` 与 `executor` 共用 `isolated_index_env()`：在私有临时目录中以 `git read-tree HEAD` 初始化 `GIT_INDEX_FILE`（无 `HEAD` 时从空索引开始），仅暂存本次 commit 的快照路径（同时从源索引继承已暂存删除的再生忽略文件及 `git mv` 重命名源路径删除）；
+   - `preflight._diff_check()` 启用 `isolate_objects=True`，将 `GIT_OBJECT_DIRECTORY` 指向临时目录并通过 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 只读引用真实对象库，确保 preflight 阶段绝不向主仓或子模块 `.git/objects` 写入悬空松散对象；
+   - 写提交入口（`commit-session` / `fast-commit` / `apply-plan` / 非 `--dry-run` 的 `commit`）在调用模型或等待 stdin 前先做 `.git` / `objects` / `refs` 可写性预检，若处于只读挂载 `.git` 的沙盒环境中立即以 `GIT_DIR_READONLY`（退出码 `24`）快速失败并提示改在沙盒外执行；
    - 预先 `git add` 但被 `--exclude` / `--include` 排除的文件绝不会被顺带提交，多提交计划之间也互不串扰；
    - 提交成功后仅将已提交路径同步回主 `.git/index`（`git reset -q HEAD -- <paths>`），提交失败时主 `.git/index` 零污染。
 
@@ -54,6 +56,17 @@
 - `sign-mode=auto` 在无 TTY 或只读 `~/.gnupg` 沙箱下无法唤醒 `pinentry` 时会自动回退到无签名提交；若需强制签名失败即阻断，应显式传 `--sign-mode signed`。
 
 ## 变更历史
+
+### 2026-12-15 - preflight 零写临时对象库隔离与 `.git` 只读快速失败（`GIT_DIR_READONLY`）
+
+**变更内容**:
+1. `isolated_index_env()` 新增 `isolate_objects=True` 模式，在 `preflight._diff_check()` 中将 `GIT_OBJECT_DIRECTORY` 隔离至临时目录并将真实 `objects` 目录加入 `GIT_ALTERNATE_OBJECT_DIRECTORIES`，消除 preflight 向主仓/子模块 `.git/objects` 写入松散对象的问题；
+2. 新增 `ErrorCode.GIT_DIR_READONLY = 24` 与 `ensure_plan_git_writable()`，在 `commit-session` / `fast-commit` / `apply-plan` 执行前对目标主仓与子模块的 `.git` / `objects` / `refs` 做零写可写性检查，避免只读 `.git` 沙盒下误报 `PREFLIGHT_FAILED` 或浪费模型调用；
+3. 补充 `SKILL.md`、`references/error-codes.md`、`references/safety.md` 说明以及只读 `.git` / 子模块对象库隔离单测与集成测试。
+
+**变更理由**: 沙盒通常将工作区 `.git`（含子模块 `.git/modules/*`）挂载为只读；此前 `preflight` 会向真实对象库写临时 blob 导致误报 `PREFLIGHT_FAILED`，且失败信息容易被误解为子模块临时文件缺陷。
+
+**影响范围**: `skills/commit/scripts/lib/{errors,executor,preflight,cli}.py`、`skills/commit/tests/{test_preflight,test_isolation_and_regressions}.py`、`skills/commit/{SKILL.md,references/error-codes.md,references/safety.md}`、`DESIGN.md`。
 
 ### 2026-12-05 - 默认单提交详尽收敛、`unit_ids` 弹性拆分与提交索引隔离修复
 

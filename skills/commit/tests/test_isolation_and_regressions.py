@@ -325,6 +325,95 @@ class IsolationAndRegressionsTest(unittest.TestCase):
         self.assertEqual(err["error_code"], "MESSAGE_FILE_INVALID")
         self.assertIn("解析失败", err["message"])
 
+    def test_readonly_submodule_git_dir_fails_fast_while_prepare_succeeds(self) -> None:
+        child = Path(self.tempdir.name) / "ro_child"
+        child.mkdir()
+        init_git_repo(child)
+        (child / "item.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(child), "add", "item.py"], check=True)
+        subprocess.run(["git", "-C", str(child), "commit", "-m", "init child"], check=True, capture_output=True)
+
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "protocol.file.allow=always", "submodule", "add", str(child), "vendor/ro"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "add ro sub"], check=True, capture_output=True)
+
+        sub_repo = self.repo / "vendor/ro"
+        (sub_repo / "item.py").write_text("v = 2\n", encoding="utf-8")
+        sub_git_dir = Path(
+            subprocess.run(["git", "-C", str(sub_repo), "rev-parse", "--git-dir"], capture_output=True, text=True, check=True).stdout.strip()
+        )
+        if not sub_git_dir.is_absolute():
+            sub_git_dir = (sub_repo / sub_git_dir).resolve()
+        sub_objects_dir = sub_git_dir / "objects"
+
+        os.chmod(sub_objects_dir, 0o555)
+        os.chmod(sub_git_dir, 0o555)
+        try:
+            # 1. Read-only prepare still succeeds
+            prep_plan = Path(self.tempdir.name) / "ro-plan.json"
+            prep = subprocess.run(
+                ["python3", "-B", str(SCRIPT), "prepare", "--repo", str(self.repo), "--out", str(prep_plan), "--sign-mode", "unsigned", "--json"],
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            self.assertTrue(json.loads(prep.stdout)["ok"])
+
+            # 2. commit-session fails fast with GIT_DIR_READONLY before emitting phase=prepared
+            session = subprocess.run(
+                ["python3", "-B", str(SCRIPT), "commit-session", "--repo", str(self.repo), "--sign-mode", "unsigned", "--json"],
+                input="",
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(session.returncode, 24, session.stdout + session.stderr)
+            lines = [line for line in session.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            err = json.loads(lines[0])
+            self.assertEqual(err["error_code"], "GIT_DIR_READONLY")
+            readonly_repos = err["details"]["readonly_repos"]
+            self.assertTrue(any(item["repo_path"] == str(sub_repo) for item in readonly_repos))
+
+            # 3. fast-commit and apply-plan also fail fast with GIT_DIR_READONLY
+            msg_file = Path("/tmp") / f"commit-messages-ro-{os.getpid()}.json"
+            self.addCleanup(lambda: msg_file.exists() and msg_file.unlink())
+            msg_file.write_text(
+                json.dumps(
+                    {
+                        "commits": [
+                            {"id": "submodule-internal:vendor/ro", "type": "feat", "title": "更新子模块", "bullets": ["更新 item.py"]},
+                            {"id": "repo:submodule-pointers", "type": "chore", "title": "同步子模块指针", "bullets": ["更新 vendor/ro 指针"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fast = subprocess.run(
+                ["python3", "-B", str(SCRIPT), "fast-commit", "--repo", str(self.repo), "--messages-file", str(msg_file), "--sign-mode", "unsigned", "--json"],
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(fast.returncode, 24, fast.stdout + fast.stderr)
+            self.assertEqual(json.loads(fast.stdout)["error_code"], "GIT_DIR_READONLY")
+
+            applied = subprocess.run(
+                ["python3", "-B", str(SCRIPT), "apply-plan", "--plan-file", str(prep_plan), "--messages-file", str(msg_file), "--repo", str(self.repo), "--sign-mode", "unsigned", "--json"],
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(applied.returncode, 24, applied.stdout + applied.stderr)
+            self.assertEqual(json.loads(applied.stdout)["error_code"], "GIT_DIR_READONLY")
+        finally:
+            os.chmod(sub_git_dir, 0o755)
+            os.chmod(sub_objects_dir, 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

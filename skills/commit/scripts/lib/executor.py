@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from .coverage import resolve_commit_paths, run_coverage_from_plan
@@ -58,16 +59,115 @@ def _source_git_env(env: dict[str, str]) -> tuple[dict[str, str], bool]:
     return source_env, True
 
 
+def _resolve_repo_git_dir(repo_path: str, env: dict[str, str], error_code: ErrorCode) -> Path:
+    git_dir = git(repo_path, "rev-parse", "--git-dir", env=env)
+    if git_dir.returncode != 0:
+        raise SkillError(error_code, git_dir.stderr.strip() or "无法定位 Git 目录", {"repo_path": repo_path})
+    resolved = Path(git_dir.stdout.strip())
+    if not resolved.is_absolute():
+        resolved = Path(repo_path, resolved)
+    return resolved
+
+
+def _resolve_repo_git_path(repo_path: str, subpath: str, env: dict[str, str], error_code: ErrorCode) -> Path:
+    result = git(repo_path, "rev-parse", "--git-path", subpath, env=env)
+    if result.returncode != 0:
+        raise SkillError(error_code, result.stderr.strip() or f"无法定位 Git {subpath}", {"repo_path": repo_path})
+    resolved = Path(result.stdout.strip())
+    if not resolved.is_absolute():
+        resolved = Path(repo_path, resolved)
+    return resolved
+
+
+def _resolve_repo_objects_dir(repo_path: str, env: dict[str, str], error_code: ErrorCode) -> Path:
+    override = env.get("GIT_OBJECT_DIRECTORY")
+    if override:
+        resolved = Path(override)
+        return resolved if resolved.is_absolute() else Path(repo_path, resolved)
+    return _resolve_repo_git_path(repo_path, "objects", env, error_code)
+
+
+def _format_git_alternate_dir(path: str) -> str:
+    if os.pathsep in path or path.startswith('"'):
+        escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return path
+
+
+def _is_dir_writable(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if (stat.S_IMODE(st.st_mode) & 0o222) == 0:
+        return False
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+        try:
+            if os.statvfs(path).f_flag & os.ST_RDONLY:
+                return False
+        except OSError:
+            pass
+    return os.access(path, os.W_OK)
+
+
+def ensure_plan_git_writable(plan: dict[str, object], env: dict[str, str] | None = None) -> None:
+    """Fail fast before burning model/AI turns when target .git metadata is read-only."""
+    commits = plan.get("commits", [])
+    if not commits:
+        return
+    check_env = clean_git_env(env if env is not None else os.environ.copy())
+    seen: set[str] = set()
+    readonly_repos: list[dict[str, object]] = []
+    for commit in commits:
+        repo_path = str(commit.get("repo_path", ""))
+        if not repo_path or repo_path in seen:
+            continue
+        seen.add(repo_path)
+        if not os.path.isdir(repo_path):
+            continue
+        git_dir = _resolve_repo_git_dir(repo_path, check_env, ErrorCode.GIT_DIR_READONLY)
+        objects_dir = _resolve_repo_objects_dir(repo_path, check_env, ErrorCode.GIT_DIR_READONLY)
+        candidates = [git_dir, objects_dir]
+        refs_res = git(repo_path, "rev-parse", "--git-path", "refs", env=check_env)
+        if refs_res.returncode == 0 and refs_res.stdout.strip():
+            refs_path = Path(refs_res.stdout.strip())
+            if not refs_path.is_absolute():
+                refs_path = Path(repo_path, refs_path)
+            if refs_path.exists():
+                candidates.append(refs_path)
+        readonly_paths: list[str] = []
+        for candidate in candidates:
+            if not _is_dir_writable(candidate):
+                text = str(candidate)
+                if text not in readonly_paths:
+                    readonly_paths.append(text)
+        if readonly_paths:
+            readonly_repos.append(
+                {
+                    "repo_path": repo_path,
+                    "git_dir": str(git_dir),
+                    "objects_dir": str(objects_dir),
+                    "readonly_paths": readonly_paths,
+                }
+            )
+    if readonly_repos:
+        raise SkillError(
+            ErrorCode.GIT_DIR_READONLY,
+            "目标仓库或其子模块的 Git 元数据目录为只读，无法写入提交对象或更新引用/索引；请在具备 .git 写权限的环境（如沙盒外）重新执行。",
+            {
+                "readonly_repos": readonly_repos,
+                "hint": "当前环境（常见于将 .git 只读挂载的沙盒）禁止写入 .git 或其 objects 目录；请改在沙盒外重新执行 commit-session / fast-commit / apply-plan。",
+            },
+        )
+
+
 def _resolve_repo_index_path(repo_path: str, env: dict[str, str], error_code: ErrorCode) -> Path:
     override = env.get("GIT_INDEX_FILE")
     if override:
         return Path(override)
-    git_dir = git(repo_path, "rev-parse", "--git-dir", env=env)
-    if git_dir.returncode != 0:
-        raise SkillError(error_code, git_dir.stderr.strip() or "无法定位 Git index", {"repo_path": repo_path})
-    index_dir = Path(git_dir.stdout.strip())
-    if not index_dir.is_absolute():
-        index_dir = Path(repo_path, index_dir)
+    index_dir = _resolve_repo_git_dir(repo_path, env, error_code)
     return index_dir / "index" if index_dir.is_dir() else index_dir
 
 
@@ -76,18 +176,33 @@ def isolated_index_env(
     repo_path: str,
     base_env: dict[str, str],
     error_code: ErrorCode = ErrorCode.GIT_ADD_FAILED,
+    isolate_objects: bool = False,
 ):
-    """Create a temporary Git index seeded from HEAD so pre-staged excluded files never leak."""
+    """Create a temporary Git index (and optional temporary object store) seeded from HEAD."""
     if not os.path.isdir(repo_path):
         yield base_env
         return
     source_index = _resolve_repo_index_path(repo_path, base_env, error_code)
+    source_objects = (
+        _resolve_repo_objects_dir(repo_path, base_env, error_code).resolve()
+        if isolate_objects
+        else None
+    )
     with tempfile.TemporaryDirectory(prefix="commit-idx-") as tmpdir:
         temp_index = str(Path(tmpdir, "index"))
         isolated = dict(base_env)
         isolated["GIT_INDEX_FILE"] = temp_index
         if source_index.exists():
             isolated[SOURCE_INDEX_ENV_KEY] = str(source_index)
+        if source_objects is not None:
+            temp_objects = Path(tmpdir, "objects")
+            temp_objects.mkdir(parents=True, exist_ok=True)
+            isolated["GIT_OBJECT_DIRECTORY"] = str(temp_objects)
+            alternates = [_format_git_alternate_dir(str(source_objects))]
+            existing_alternates = base_env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+            if existing_alternates:
+                alternates.append(existing_alternates)
+            isolated["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(alternates)
         if head_exists(repo_path):
             seeded = git(repo_path, "read-tree", "HEAD", env=clean_git_env(isolated))
             if seeded.returncode != 0:
@@ -339,6 +454,7 @@ def apply_plan(
             message_coverage_audit=message_coverage_audit,
             noop=True,
         )
+    ensure_plan_git_writable(plan)
     effective_global = resolve_sign_mode(requested, sign_context)
     for commit_entry in plan["commits"]:
         requested_mode = str(commit_entry.get("sign_mode") or requested)

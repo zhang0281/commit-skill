@@ -65,7 +65,7 @@ export commit_timeout='90'   # 可选：0 < timeout <= 600
 
 ### 1) 启动 commit-session 并固化 snapshot
 
-此命令须运行在能保持 stdin/stdout 的交互进程中（如持久 terminal 或带 `stdin=PIPE` 的 `Popen`）：
+此命令须运行在能保持 stdin/stdout 的交互进程中（如持久 terminal 或带 `stdin=PIPE` 的 `Popen`），且需要目标仓库及子模块 `.git` 目录的写权限（写入对象/引用/索引，并可能访问 GPG agent 或 custom model endpoint）；若当前宿主沙盒将 `.git` 挂载为只读，或在脚本返回 `GIT_DIR_READONLY`（退出码 `24`）时，请直接在沙盒外执行本命令：
 
 ```bash
 python3 "$COMMIT_SKILL_SCRIPT" commit-session --repo . --json
