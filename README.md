@@ -96,9 +96,10 @@ python3 "$COMMIT_SKILL_SCRIPT" doctor --probe --json
 
 ## 兼容性
 
+- **Antigravity**：安装至技能目录（如 `~/.gemini/config/skills/commit/`）后支持 `/commit` 调用；`SKILL.md` 显式声明对写提交流程（`commit-session` / `fast-commit` / `apply-plan`）与 `doctor --probe` 首次调用直接开启 `BypassSandbox: true` 并使用纯字面量脚本绝对路径（适配命令前缀自动放行），避免在标准沙箱内空跑触发 `GIT_DIR_READONLY`
 - **Codex**：通过 `skills/commit/agents/openai.yaml` 暴露 metadata
 - **Claude Code**：通过仓库根 `.claude-plugin/marketplace.json` 暴露 marketplace 信息
-- 两端共享同一份 `skills/commit/SKILL.md` 与 `skills/commit/scripts/` 逻辑
+- 各宿主共享同一份 `skills/commit/SKILL.md` 与 `skills/commit/scripts/` 逻辑
 
 ## 默认工作流
 

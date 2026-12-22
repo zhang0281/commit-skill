@@ -2,7 +2,7 @@
 
 ## 设计目标
 
-- 将 `commit` 技能托管为可独立分发的仓库，同时兼容 Codex、Claude Code 与 cc-switch
+- 将 `commit` 技能托管为可独立分发的仓库，同时兼容 Antigravity、Codex、Claude Code 与 cc-switch
 - 通过受限 JSON 协议 + 单入口多模块脚本架构，将确定性边界留在脚本、语义提炼留在 AI
 - 将 `$commit` 的提交边界固定为“启动时扫描到的路径与内容快照”，避免执行期追赶后续新增改动
 - **默认收敛为 1 个详尽的原子提交**，仅在跨子模块物理边界、改动明显正交互不相关、或用户显式要求拆分时才拆为多提交
@@ -35,7 +35,7 @@
 5. **基于 `HEAD` 独立临时索引的提交隔离事务与 preflight 零写对象库**
    - `preflight` 与 `executor` 共用 `isolated_index_env()`：在私有临时目录中以 `git read-tree HEAD` 初始化 `GIT_INDEX_FILE`（无 `HEAD` 时从空索引开始），仅暂存本次 commit 的快照路径（同时从源索引继承已暂存删除的再生忽略文件及 `git mv` 重命名源路径删除）；
    - `preflight._diff_check()` 启用 `isolate_objects=True`，将 `GIT_OBJECT_DIRECTORY` 指向临时目录并通过 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 只读引用真实对象库，确保 preflight 阶段绝不向主仓或子模块 `.git/objects` 写入悬空松散对象；
-   - 写提交入口（`commit-session` / `fast-commit` / `apply-plan` / 非 `--dry-run` 的 `commit`）在调用模型或等待 stdin 前先做 `.git` / `objects` / `refs` 可写性预检，若处于只读挂载 `.git` 的沙盒环境中立即以 `GIT_DIR_READONLY`（退出码 `24`）快速失败并提示改在沙盒外执行；
+   - 写提交入口（`commit-session` / `fast-commit` / `apply-plan` / 非 `--dry-run` 的 `commit`）在调用模型或等待 stdin 前先做 `.git` / `objects` / `refs` 可写性预检，若处于只读挂载 `.git` 的沙盒环境中立即以 `GIT_DIR_READONLY`（退出码 `24`）快速失败；同时 `SKILL.md` 对 Antigravity 等默认只读挂载 `.git`、隔离 `~/.gnupg` 并断网的宿主显式声明首次调用直接设置 `BypassSandbox: true` 及使用字面量绝对路径命令形状，从源头消除沙盒内试跑重试与前缀匹配失效；
    - 预先 `git add` 但被 `--exclude` / `--include` 排除的文件绝不会被顺带提交，多提交计划之间也互不串扰；
    - 提交成功后仅将已提交路径同步回主 `.git/index`（`git reset -q HEAD -- <paths>`），提交失败时主 `.git/index` 零污染。
 
@@ -56,6 +56,17 @@
 - `sign-mode=auto` 在无 TTY 或只读 `~/.gnupg` 沙箱下无法唤醒 `pinentry` 时会自动回退到无签名提交；若需强制签名失败即阻断，应显式传 `--sign-mode signed`。
 
 ## 变更历史
+
+### 2026-12-22 - Antigravity 沙箱外权限前置直申与低位 PID 测试后缀修复
+
+**变更内容**:
+1. 在 `skills/commit/SKILL.md` 核心约束、资源路径解析、入口分流与默认执行链中，显式声明 Antigravity 宿主下 `commit-session`、`fast-commit`、`apply-plan` 与 `doctor --probe` 首次调用 `run_command` 必须直接传入 `BypassSandbox: true`（纯静态 `doctor` 与临时文件准备保持沙箱内执行），并要求使用解析后的纯字面量脚本绝对路径以兼容命令前缀自动放行；
+2. 同步更新 `executor.py` 的 `GIT_DIR_READONLY` 提示、`references/{error-codes,safety}.md`、`README.md` 与 `DESIGN.md`；
+3. 修复 `test_isolation_and_regressions.py` 在沙箱低位 PID（`< 100`）下 `commit-messages-ro-<pid>.json` 随机段不足 6 位误触发 `INVALID_ARGUMENT` 的问题，并在 `test_entrypoint.py` 新增 `SKILL.md` Antigravity 前置提权与字面量路径规范回归测试。
+
+**变更理由**: Antigravity 默认执行“除非明确另有说明，否则先在标准沙箱内尝试”的规则；此前 `SKILL.md` 采用“若 `.git` 只读或返回 `24` 时改在沙盒外执行”的被动兜底措辞，导致模型每次 `/commit` 先在沙箱内空跑一轮触发 `GIT_DIR_READONLY` 后才二次申请沙箱外权限。
+
+**影响范围**: `skills/commit/{SKILL.md,references/error-codes.md,references/safety.md,scripts/lib/executor.py,tests/test_entrypoint.py,tests/test_isolation_and_regressions.py}`、`README.md`、`DESIGN.md`。
 
 ### 2026-12-15 - preflight 零写临时对象库隔离与 `.git` 只读快速失败（`GIT_DIR_READONLY`）
 

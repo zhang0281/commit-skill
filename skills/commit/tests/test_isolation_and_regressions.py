@@ -380,7 +380,7 @@ class IsolationAndRegressionsTest(unittest.TestCase):
             self.assertTrue(any(item["repo_path"] == str(sub_repo) for item in readonly_repos))
 
             # 3. fast-commit and apply-plan also fail fast with GIT_DIR_READONLY
-            msg_file = Path("/tmp") / f"commit-messages-ro-{os.getpid()}.json"
+            msg_file = Path("/tmp") / f"commit-messages-ro-{os.getpid():06d}.json"
             self.addCleanup(lambda: msg_file.exists() and msg_file.unlink())
             msg_file.write_text(
                 json.dumps(

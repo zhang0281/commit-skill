@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "commit_skill.py"
+SKILL_MD = Path(__file__).resolve().parents[1] / "SKILL.md"
 
 
 class EntryPointTest(unittest.TestCase):
@@ -23,3 +24,11 @@ class EntryPointTest(unittest.TestCase):
                 sys.path.remove(str(SCRIPT.parent))
             except ValueError:
                 pass
+
+    def test_skill_md_declares_antigravity_upfront_bypass_sandbox_and_literal_path(self) -> None:
+        text = SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn("Antigravity", text)
+        self.assertIn("BypassSandbox: true", text)
+        self.assertIn("禁止**先在标准沙箱内试跑", text)
+        self.assertIn("纯字面量绝对路径", text)
+        self.assertIn("doctor --probe", text)

@@ -14,7 +14,7 @@ Read this when a script returns `ok=false`, `passed=false`, non-zero exit code, 
 | `GIT_DIFF_FAILED` | 21 | diff scan failed | Report stderr; stop |
 | `GIT_ADD_FAILED` | 22 | staging failed | Report pathspec/details |
 | `GIT_COMMIT_FAILED` | 23 | commit failed | Report attempts; inspect index cleanup |
-| `GIT_DIR_READONLY` | 24 | target repo or submodule `.git` / `objects` is read-only (e.g., sandbox) | Re-run outside the sandbox or restore write access to `.git` |
+| `GIT_DIR_READONLY` | 24 | target repo or submodule `.git` / `objects` is read-only (e.g., sandbox) | Run directly outside the sandbox (e.g., `BypassSandbox: true` on first call in Antigravity) or restore write access to `.git` |
 | `COVERAGE_GAP` | 30 | uncovered, out-of-snapshot, missing pointer, or fingerprint drift | Fix plan or rerun plan |
 | `PLAN_APPLY_FAILED` | 31 | plan execution failed | Report details; stop |
 | `PREFLIGHT_FAILED` | 32 | temporary-index diff check or configured test failed | Read `preflight`; do not commit |

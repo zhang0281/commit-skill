@@ -1,6 +1,6 @@
 ---
 name: commit
-description: 拆分并创建规范 Git 提交。Use when Codex or Claude Code needs to inspect working tree changes, default to converging cohesive changes into one detailed atomic commit (splitting only across submodule boundaries, genuinely orthogonal concerns, or explicit split requests), and hand plan validation, coverage audit, isolated staging, signing, and git commit execution entirely to scripts under hard constraints.
+description: 拆分并创建规范 Git 提交。Use when Antigravity, Codex, or Claude Code needs to inspect working tree changes, default to converging cohesive changes into one detailed atomic commit (splitting only across submodule boundaries, genuinely orthogonal concerns, or explicit split requests), and hand plan validation, coverage audit, isolated staging, signing, and git commit execution entirely to scripts under hard constraints.
 ---
 
 # Commit
@@ -18,6 +18,7 @@ description: 拆分并创建规范 Git 提交。Use when Codex or Claude Code ne
   - 正交混杂改动或显式拆分（`split_mode=split`）：当 `message_template` 提供 `candidate_units` 且各单元属于互不相关的独立改动（或 `split_policy=split`）时，使用 `commits[].unit_ids` 对全部 `candidate_units` 做不重不漏归并拆分。
 - **硬限制**：不得让 AI 传入或修改 `paths/repo_path/sign_mode/coverage_baseline`；不得丢弃或重复任何 `id` / `unit_id`。
 - **执行约束**：不要手写会改变仓库状态的 Git 命令；不要启用子代理；不要输出冗长过程说明。加载本 skill 后立即执行，不要先搜索 memory，不要读取其他 skill，也不要另跑 `git diff`、tests、coverage、inventory 或 `git verify-commit`。仅当脚本返回非零错误码时读取对应 reference。
+- **宿主沙箱与权限前置约束（Antigravity 必读）**：在 **Antigravity** 中，标准沙箱会将 `.git`（含子模块 `.git/modules/*`）只读挂载、隔离 `~/.gnupg`（导致 GPG 无法签名或被静默降级）并阻断外部网络（导致 `commit_url` 自定义模型与 `doctor --probe` 无法访问）。因此在 Antigravity 中执行 `commit-session`、`fast-commit`、`apply-plan` 及 `doctor --probe` 时，**首次调用 `run_command` 就必须直接传入 `BypassSandbox: true` 申请沙箱外权限**（命中系统沙箱规则的“明确另有说明”豁免，**禁止**先在标准沙箱内试跑触发 `GIT_DIR_READONLY` 后再重试）；仅不带 `--probe` 的纯静态 `doctor` 保持在标准沙箱内运行，`fast-commit` 所需的 `/tmp/commit-messages-<random>.json` 也先用文件工具或在沙箱内写好后再单独对 `fast-commit` 申请沙箱外执行。在 Codex / Claude Code 等其他沙箱宿主中，若宿主沙箱限制 `.git` / GPG / 网络同样直接申请沙箱外执行，或在收到 `GIT_DIR_READONLY`（退出码 `24`）时立即改在沙箱外执行。
 
 ## 资源路径解析（防止误找项目目录）
 
@@ -25,14 +26,15 @@ description: 拆分并创建规范 Git 提交。Use when Codex or Claude Code ne
 
 - `COMMIT_SKILL_DIR` = 当前 `SKILL.md` 所在目录的绝对路径。
 - `COMMIT_SKILL_SCRIPT="$COMMIT_SKILL_DIR/scripts/commit_skill.py"`。
+- **保持纯字面量命令格式（适配 Always Allow 前缀匹配）**：调用命令时直接将下方示例中的 `"$COMMIT_SKILL_SCRIPT"` 替换为解析后的**纯字面量绝对路径**（例如 `python3 /abs/path/to/scripts/commit_skill.py ...`），**不要**在命令行中保留 `$COMMIT_SKILL_SCRIPT` 变量展开、`$(...)` 命令替换或拼接 `COMMIT_SKILL_SCRIPT=... &&`，确保宿主（如 Antigravity）按命令前缀自动放行稳定生效。
 - 不要写死某台机器上的安装路径；启动宿主的项目目录只作为目标仓库传给 `--repo`（如 `--repo .`）。
 
 ## `$commit` 入口与子命令分流
 
 只检查 `$commit` 后的**第一个非空 token**：
 
-- 首 token 严格为 `doctor`：执行 `python3 "$COMMIT_SKILL_SCRIPT" doctor --json`，不启动 `commit-session`。
-- `$commit doctor --probe`（或 `doctor` 后自然语言要求实际验证模型）：执行 `doctor --probe --json`。
+- 首 token 严格为 `doctor`：执行 `python3 "$COMMIT_SKILL_SCRIPT" doctor --json`，不启动 `commit-session`（纯本地静态检查，在标准沙箱内直接执行）。
+- `$commit doctor --probe`（或 `doctor` 后自然语言要求实际验证模型）：执行 `doctor --probe --json`（需访问模型网络端点；在 Antigravity 中首次调用即须设 `BypassSandbox: true`）。
 - 首 token 不是 `doctor`：整段 suffix 按提交要求处理，例如 `$commit 只提交 src/api.py`；若要提交名为 `doctor` 的路径，请写 `$commit 提交 doctor`。
 
 ## 可选模型 backend 与配置诊断
@@ -65,7 +67,10 @@ export commit_timeout='90'   # 可选：0 < timeout <= 600
 
 ### 1) 启动 commit-session 并固化 snapshot
 
-此命令须运行在能保持 stdin/stdout 的交互进程中（如持久 terminal 或带 `stdin=PIPE` 的 `Popen`），且需要目标仓库及子模块 `.git` 目录的写权限（写入对象/引用/索引，并可能访问 GPG agent 或 custom model endpoint）；若当前宿主沙盒将 `.git` 挂载为只读，或在脚本返回 `GIT_DIR_READONLY`（退出码 `24`）时，请直接在沙盒外执行本命令：
+此命令须运行在能保持 stdin/stdout 的交互进程中（如持久 terminal、后台交互任务或带 `stdin=PIPE` 的 `Popen`），且需要目标仓库及子模块 `.git` 目录写权限、GPG Agent 访问权及可选 custom model 网络访问权：
+
+- **Antigravity 宿主**：**首次调用 `run_command` 即必须直接设置 `BypassSandbox: true`**（标准沙箱只读挂载 `.git`、隔离 `~/.gnupg` 并断网），**禁止**先在标准沙箱内试跑；命令行直接填入 `commit_skill.py` 的字面量绝对路径。若进程转入后台等待 `stdin`（`message_source="stdin"` 或 `phase="fallback"`），通过 `manage_task`（`send_input`）向该任务写入 messages JSON。
+- **其他沙箱宿主（Codex / Claude Code 等）**：若宿主沙箱限制 `.git` 写入、GPG 或网络，直接按宿主提权参数在沙箱外执行；若脚本返回 `GIT_DIR_READONLY`（退出码 `24`），立即改在沙箱外执行。
 
 ```bash
 python3 "$COMMIT_SKILL_SCRIPT" commit-session --repo . --json
@@ -141,7 +146,7 @@ AI 读取 `phase=prepared` 后，向同一进程 stdin 写入一个 messages JSO
 
 `phase=complete` 即最终证据，AI 不得再补跑 `inventory`、`git status` 或 `git verify-commit`。
 
-兼容非交互入口（仅当宿主无法保持 stdin 时使用）：
+兼容非交互入口（仅当宿主无法保持 stdin 时使用；先用文件工具或在沙箱内写好 `/tmp/commit-messages-<random>.json`，再单独对下方 `fast-commit` 命令申请沙箱外权限，Antigravity 中首次调用即设 `BypassSandbox: true`）：
 
 ```bash
 python3 "$COMMIT_SKILL_SCRIPT" fast-commit \

@@ -158,7 +158,7 @@ def ensure_plan_git_writable(plan: dict[str, object], env: dict[str, str] | None
             "目标仓库或其子模块的 Git 元数据目录为只读，无法写入提交对象或更新引用/索引；请在具备 .git 写权限的环境（如沙盒外）重新执行。",
             {
                 "readonly_repos": readonly_repos,
-                "hint": "当前环境（常见于将 .git 只读挂载的沙盒）禁止写入 .git 或其 objects 目录；请改在沙盒外重新执行 commit-session / fast-commit / apply-plan。",
+                "hint": "当前环境（常见于将 .git 只读挂载的沙盒）禁止写入 .git 或其 objects 目录；请直接在沙盒外执行 commit-session / fast-commit / apply-plan（例如 Antigravity 中首次调用即设置 BypassSandbox: true）。",
             },
         )
 
